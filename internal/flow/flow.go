@@ -1,7 +1,8 @@
-// Package flow runs fmt -> init -> validate -> plan and renders a
-// structured plan summary: impact grouped by action, risk-ranked, with
-// attribute-level changes. Scope ends at the plan; apply is performed
-// with OpenTofu directly against the saved plan file.
+// Package flow runs fmt -> init -> validate -> plan (OpenTofu or
+// Terraform) and renders a structured plan summary: impact grouped by
+// action, risk-ranked, with attribute-level changes. Scope ends at
+// the plan; apply is performed with OpenTofu or Terraform directly
+// against the saved plan file.
 package flow
 
 import (
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	"github.com/Satya-jit/tofu-flow/internal/plan"
+	"github.com/Satya-jit/tofu-flow/internal/policy"
 )
 
 type Options struct {
@@ -29,16 +31,49 @@ type Options struct {
 	SkipFmt       bool
 	LockTimeout   string
 	NoColor       bool
-	Out           io.Writer
-	Now           func() time.Time
+	// FailOn is the risk gate threshold (LOW, MEDIUM or HIGH). Empty
+	// falls back to the policy file's fail_on; both empty disables
+	// the threshold gate (policy violations still fail).
+	FailOn string
+	// PolicyPath overrides the policy file location. Empty means
+	// <dir>/.tofuflow.yaml, loaded when present.
+	PolicyPath string
+	Out        io.Writer
+	Now        func() time.Time
+	// LookPath resolves a binary name on PATH; injectable for tests.
+	// Defaults to exec.LookPath.
+	LookPath func(string) (string, error)
+}
+
+// GateError reports a failed risk gate: plan risk at or above the
+// fail-on threshold, or explicit policy violations. The plan and
+// summaries are still written; only the exit status signals failure.
+// main maps it to exit code 3.
+type GateError struct {
+	Risk       plan.Risk
+	Threshold  string // empty when only violations triggered the gate
+	Violations []string
+}
+
+func (e *GateError) Error() string {
+	var parts []string
+	if e.Threshold != "" {
+		parts = append(parts, fmt.Sprintf(
+			"risk gate failed: plan risk %s is at or above fail-on threshold %s",
+			e.Risk, e.Threshold))
+	}
+	for _, v := range e.Violations {
+		parts = append(parts, "policy violation: "+v)
+	}
+	return strings.Join(parts, "; ")
 }
 
 func (o *Options) defaults() {
 	if o.Dir == "" {
 		o.Dir = "."
 	}
-	if o.Bin == "" {
-		o.Bin = "tofu"
+	if o.LookPath == nil {
+		o.LookPath = exec.LookPath
 	}
 	if o.LockTimeout == "" {
 		o.LockTimeout = "5m"
@@ -172,9 +207,28 @@ func (o Options) checkSteps() int {
 	return n
 }
 
+// resolveBin picks the IaC binary when --bin is not set: OpenTofu
+// (tofu) is preferred, Terraform is the fallback. An explicit Bin
+// always wins, even if it is not on PATH (the run error says so).
+func (o *Options) resolveBin() error {
+	if o.Bin != "" {
+		return nil
+	}
+	for _, name := range []string{"tofu", "terraform"} {
+		if _, err := o.LookPath(name); err == nil {
+			o.Bin = name
+			return nil
+		}
+	}
+	return fmt.Errorf("neither tofu nor terraform found on PATH; install OpenTofu or Terraform, or pass --bin")
+}
+
 // Check runs fmt + init + validate.
 func Check(o Options) error {
 	o.defaults()
+	if err := o.resolveBin(); err != nil {
+		return err
+	}
 	return o.check(o.checkSteps())
 }
 
@@ -294,8 +348,15 @@ func Present(out io.Writer, s plan.Summary, color bool) {
 		}
 	}
 
+	if len(s.PolicyViolations) > 0 {
+		fmt.Fprintf(out, "\n%s\n", c.bold("Policy violations"))
+		for _, v := range s.PolicyViolations {
+			fmt.Fprintf(out, "  %s %s\n", c.red("!"), v)
+		}
+	}
+
 	if len(s.Drift) > 0 {
-		fmt.Fprintf(out, "\n%s\n", c.bold("Drift (modified outside OpenTofu)"))
+		fmt.Fprintf(out, "\n%s\n", c.bold("Drift (modified outside OpenTofu/Terraform)"))
 		for _, ch := range s.Drift {
 			fmt.Fprintf(out, "  %s\n", ch.Address)
 			for _, attr := range ch.Attributes {
@@ -305,10 +366,47 @@ func Present(out io.Writer, s plan.Summary, color bool) {
 	}
 }
 
+func (o Options) loadPolicy() (policy.Policy, error) {
+	if o.PolicyPath != "" {
+		pol, found, err := policy.LoadFile(o.PolicyPath)
+		if err != nil {
+			return policy.Policy{}, err
+		}
+		if !found {
+			return policy.Policy{}, fmt.Errorf("policy file %s not found", o.PolicyPath)
+		}
+		return pol, nil
+	}
+	pol, _, err := policy.Load(o.Dir)
+	return pol, err
+}
+
 // Plan runs checks, writes a saved plan and renders its summary.
-// Apply is out of scope and performed with OpenTofu directly.
+// Apply is out of scope and performed with OpenTofu directly. When
+// the risk gate fails, Plan returns the Result together with a
+// *GateError; summaries are written either way.
 func Plan(o Options) (Result, error) {
 	o.defaults()
+	if err := o.resolveBin(); err != nil {
+		return Result{}, err
+	}
+	// Policy is loaded and validated before any plan work: an invalid
+	// policy file is a hard error, never silently ignored.
+	pol, err := o.loadPolicy()
+	if err != nil {
+		return Result{}, err
+	}
+	failOn := o.FailOn
+	if failOn == "" {
+		failOn = pol.FailOn
+	}
+	if failOn != "" {
+		threshold, err := plan.ParseRisk(failOn)
+		if err != nil {
+			return Result{}, fmt.Errorf("invalid fail-on threshold: %w", err)
+		}
+		failOn = string(threshold)
+	}
 	total := o.checkSteps() + 2
 	if err := o.check(total); err != nil {
 		return Result{}, err
@@ -350,7 +448,7 @@ func Plan(o Options) (Result, error) {
 	if env == "" && ws != "default" {
 		env = ws
 	}
-	summary, err := plan.Summarize([]byte(out), env)
+	summary, err := plan.SummarizeWithPolicy([]byte(out), env, pol)
 	if err != nil {
 		return Result{}, err
 	}
@@ -367,11 +465,28 @@ func Plan(o Options) (Result, error) {
 	var text bytes.Buffer
 	Present(&text, summary, false)
 	_ = os.WriteFile(filepath.Join(o.stateDir(), "summary.txt"), text.Bytes(), 0o600)
+	_ = os.WriteFile(filepath.Join(o.stateDir(), "summary.md"),
+		[]byte(Markdown(summary, env, filepath.Base(o.Bin))), 0o600)
 	Present(o.Out, summary, o.colorEnabled())
 
 	if summary.Total() > 0 {
 		fmt.Fprintf(o.Out, "\nSaved plan: .tofuflow/tfplan\nApply with: %s apply .tofuflow/tfplan\n",
 			filepath.Base(o.Bin))
 	}
+
+	if gate := gateError(summary, failOn); gate != nil {
+		return result, gate
+	}
 	return result, nil
+}
+
+func gateError(s plan.Summary, failOn string) *GateError {
+	gate := &GateError{Risk: s.Risk, Violations: s.PolicyViolations}
+	if failOn != "" && plan.Rank(s.Risk) >= plan.Rank(plan.Risk(failOn)) {
+		gate.Threshold = failOn
+	}
+	if gate.Threshold == "" && len(gate.Violations) == 0 {
+		return nil
+	}
+	return gate
 }

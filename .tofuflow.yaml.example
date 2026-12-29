@@ -1,0 +1,27 @@
+# tofuflow policy file — copy to .tofuflow.yaml in the configuration
+# directory. All keys are optional. Invalid files are a hard error.
+
+# Risk gate: exit 3 when plan risk is at or above this level.
+# The --fail-on flag overrides this value.
+fail_on: HIGH
+
+# Maximum delete+replace count. Exceeding it is a policy violation
+# (exit 3) and escalates the batch to HIGH risk.
+# Default when unset: 5 (risk escalation only, no violation).
+max_destroys: 2
+
+# Resource types whose delete/replace is always HIGH risk.
+protected_types:
+  - google_sql_database_instance
+  - google_storage_bucket
+  - google_container_cluster
+
+# Address globs whose delete/replace is always HIGH risk.
+protected_addresses:
+  - google_container_cluster.prod
+  - "module.gke.*"
+
+# Case-insensitive substrings matched against the environment name
+# and resource addresses; a match escalates delete/replace to HIGH.
+# Inline lists work too:
+prod_patterns: [production-eu, live]

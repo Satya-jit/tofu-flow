@@ -1,43 +1,103 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"strings"
 
 	"github.com/Satya-jit/tofu-flow/internal/flow"
+	"github.com/Satya-jit/tofu-flow/internal/plan"
 )
 
-const usage = `tofuflow — OpenTofu plan workflow with structured impact summary
+const usage = `tofuflow — OpenTofu and Terraform plan workflow with structured impact summary
 
 Usage:
   tofuflow plan   [flags] [-- extra plan args]   fmt + init + validate + saved plan + summary
   tofuflow check  [flags]                        fmt + init + validate only
   tofuflow        [flags]                        same as plan
 
+Works with OpenTofu and Terraform in one tool: when --bin is not
+set, tofu is auto-detected first, then terraform.
+
 Scope ends at the plan. The summary groups changes by action, ranks
 risk, and shows attribute-level changes. Apply the saved plan with
-OpenTofu directly:
+OpenTofu or Terraform directly:
   tofu apply .tofuflow/tfplan
+
+Summaries are written to .tofuflow/summary.txt, summary.json and
+summary.md (PR-ready markdown).
 
 Flags:
   --dir DIR           working directory (default .)
-  --bin NAME          tofu or terraform binary (default tofu)
+  --bin NAME          tofu or terraform binary (default: auto-detect,
+                      tofu preferred, terraform fallback)
   --env NAME          environment name, e.g. prod (default: workspace)
   --var-file FILE     variable file, repeatable
   --var KEY=VALUE     variable, repeatable
+  --fail-on LEVEL     risk gate: exit 3 when plan risk is at or above
+                      LEVEL (LOW, MEDIUM or HIGH). Overrides fail_on
+                      in the policy file.
+  --policy FILE       policy file (default: .tofuflow.yaml in --dir,
+                      loaded when present)
   --skip-init         skip init
   --skip-fmt          skip the fmt check
   --no-color          disable colour output (also honours NO_COLOR)
   -- ...              anything after -- is passed to tofu plan
+
+Exit codes:
+  0  success
+  1  error (fmt, init, validate or plan failure)
+  2  usage error
+  3  risk gate failed (--fail-on threshold or policy violation);
+     plan and summaries are still written
 `
 
 func main() {
+	os.Exit(run(os.Args[1:]))
+}
+
+func run(args []string) int {
+	cmd, opts, err := parseArgs(args)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "%v\n\n%s", err, usage)
+		return 2
+	}
+	switch cmd {
+	case "help":
+		fmt.Print(usage)
+		return 0
+	case "check":
+		err = flow.Check(opts)
+	case "plan":
+		_, err = flow.Plan(opts)
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "\ntofuflow: %v\n", err)
+		var gate *flow.GateError
+		if errors.As(err, &gate) {
+			return 3
+		}
+		if hint := flow.HintFor(err.Error()); hint != "" {
+			fmt.Fprintf(os.Stderr, "%s\n", hint)
+		}
+		return 1
+	}
+	return 0
+}
+
+func parseArgs(args []string) (string, flow.Options, error) {
 	cmd := "plan"
-	args := os.Args[1:]
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
 		cmd = args[0]
 		args = args[1:]
+	}
+	switch cmd {
+	case "plan", "check":
+	case "help", "-h", "--help":
+		return "help", flow.Options{}, nil
+	default:
+		return "", flow.Options{}, fmt.Errorf("unknown command %q", cmd)
 	}
 
 	var extra []string
@@ -52,67 +112,61 @@ func main() {
 	opts := flow.Options{ExtraPlanArgs: extra}
 	for i := 0; i < len(args); i++ {
 		a := args[i]
-		next := func() string {
+		name, value, hasValue := strings.Cut(a, "=")
+		next := func() (string, error) {
+			if hasValue {
+				return value, nil
+			}
 			i++
 			if i >= len(args) {
-				fmt.Fprintf(os.Stderr, "flag %s needs a value\n", a)
-				os.Exit(2)
+				return "", fmt.Errorf("flag %s needs a value", a)
 			}
-			return args[i]
+			return args[i], nil
 		}
-		switch {
-		case a == "--dir":
-			opts.Dir = next()
-		case strings.HasPrefix(a, "--dir="):
-			opts.Dir = strings.TrimPrefix(a, "--dir=")
-		case a == "--bin":
-			opts.Bin = next()
-		case strings.HasPrefix(a, "--bin="):
-			opts.Bin = strings.TrimPrefix(a, "--bin=")
-		case a == "--env":
-			opts.Env = next()
-		case strings.HasPrefix(a, "--env="):
-			opts.Env = strings.TrimPrefix(a, "--env=")
-		case a == "--var-file":
-			opts.VarFiles = append(opts.VarFiles, next())
-		case strings.HasPrefix(a, "--var-file="):
-			opts.VarFiles = append(opts.VarFiles, strings.TrimPrefix(a, "--var-file="))
-		case a == "--var":
-			opts.Vars = append(opts.Vars, next())
-		case a == "--skip-init":
+		var err error
+		switch name {
+		case "--dir":
+			opts.Dir, err = next()
+		case "--bin":
+			opts.Bin, err = next()
+		case "--env":
+			opts.Env, err = next()
+		case "--var-file":
+			var v string
+			if v, err = next(); err == nil {
+				opts.VarFiles = append(opts.VarFiles, v)
+			}
+		case "--var":
+			var v string
+			if v, err = next(); err == nil {
+				opts.Vars = append(opts.Vars, v)
+			}
+		case "--fail-on":
+			var v string
+			if v, err = next(); err == nil {
+				var level plan.Risk
+				if level, err = plan.ParseRisk(v); err == nil {
+					opts.FailOn = string(level)
+				} else {
+					err = fmt.Errorf("invalid --fail-on value: %w", err)
+				}
+			}
+		case "--policy":
+			opts.PolicyPath, err = next()
+		case "--skip-init":
 			opts.SkipInit = true
-		case a == "--skip-fmt":
+		case "--skip-fmt":
 			opts.SkipFmt = true
-		case a == "--no-color":
+		case "--no-color":
 			opts.NoColor = true
-		case a == "-h" || a == "--help":
-			fmt.Print(usage)
-			return
+		case "-h", "--help":
+			return "help", flow.Options{}, nil
 		default:
-			fmt.Fprintf(os.Stderr, "unknown flag %q\n\n%s", a, usage)
-			os.Exit(2)
+			return "", flow.Options{}, fmt.Errorf("unknown flag %q", a)
+		}
+		if err != nil {
+			return "", flow.Options{}, err
 		}
 	}
-
-	var err error
-	switch cmd {
-	case "check":
-		err = flow.Check(opts)
-	case "plan":
-		_, err = flow.Plan(opts)
-	case "help", "-h", "--help":
-		fmt.Print(usage)
-		return
-	default:
-		fmt.Fprintf(os.Stderr, "unknown command %q\n\n%s", cmd, usage)
-		os.Exit(2)
-	}
-
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "\ntofuflow: %v\n", err)
-		if hint := flow.HintFor(err.Error()); hint != "" {
-			fmt.Fprintf(os.Stderr, "%s\n", hint)
-		}
-		os.Exit(1)
-	}
+	return cmd, opts, nil
 }

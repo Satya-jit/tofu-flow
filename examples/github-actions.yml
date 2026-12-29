@@ -1,0 +1,31 @@
+# Example: plan review on every pull request.
+# Copy to .github/workflows/tofuflow.yml in the infrastructure repo.
+name: tofuflow
+
+on:
+  pull_request:
+    paths:
+      - "infra/**"
+
+permissions:
+  contents: read
+  pull-requests: write # only needed when comment: true
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # Install OpenTofu (or hashicorp/setup-terraform for Terraform).
+      - uses: opentofu/setup-opentofu@a1320f892987e89d278cc92dc5adc984fb93aca4 # v2.0.2
+
+      # Cloud credentials for the plan go here, e.g.
+      # google-github-actions/auth, aws-actions/configure-aws-credentials.
+
+      - uses: Satya-jit/tofu-flow@v0.2.0
+        with:
+          dir: infra/prod
+          env: prod
+          fail-on: HIGH # block merge on HIGH-risk plans
+          comment: true # post/update the PR summary comment

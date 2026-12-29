@@ -1,6 +1,8 @@
-// Package plan turns `tofu show -json` output into a plain-English,
-// risk-ranked summary. It never prints attribute values, only addresses
-// and attribute names, so summaries are safe to paste into a PR.
+// Package plan turns `tofu show -json` output into a structured,
+// risk-ranked impact summary: changes grouped by action, with
+// attribute-level before/after values. Sensitive values are masked,
+// so summaries are safe to paste into a PR. Optional policy rules
+// (.tofuflow.yaml) escalate protected resources and record violations.
 package plan
 
 import (
@@ -8,6 +10,8 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+
+	"github.com/Satya-jit/tofu-flow/internal/policy"
 )
 
 type Risk string
@@ -17,6 +21,28 @@ const (
 	Medium Risk = "MEDIUM"
 	High   Risk = "HIGH"
 )
+
+// Rank orders risk levels for threshold comparisons: LOW < MEDIUM < HIGH.
+func Rank(r Risk) int {
+	switch r {
+	case High:
+		return 2
+	case Medium:
+		return 1
+	default:
+		return 0
+	}
+}
+
+// ParseRisk validates a risk level name (case-insensitive).
+func ParseRisk(s string) (Risk, error) {
+	switch Risk(strings.ToUpper(strings.TrimSpace(s))) {
+	case Low, Medium, High:
+		return Risk(strings.ToUpper(strings.TrimSpace(s))), nil
+	default:
+		return "", fmt.Errorf("risk level must be LOW, MEDIUM or HIGH, got %q", s)
+	}
+}
 
 type AttrChange struct {
 	Path      string `json:"path"`
@@ -41,6 +67,9 @@ type Summary struct {
 	Unchanged int            `json:"unchanged"`
 	Changes   []Change       `json:"changes"`
 	Drift     []Change       `json:"drift,omitempty"`
+	// PolicyViolations lists explicit .tofuflow.yaml limits the plan
+	// exceeds. Non-empty fails the risk gate regardless of threshold.
+	PolicyViolations []string `json:"policy_violations,omitempty"`
 }
 
 func (s Summary) Destroys() int {
@@ -135,11 +164,11 @@ func actionName(actions []string) string {
 }
 
 var reasonText = map[string]string{
-	"replace_because_cannot_update":     "the provider cannot change this attribute in place, so the resource must be recreated",
+	"replace_because_cannot_update":     "attribute cannot be updated in place; replacement required",
 	"replace_because_tainted":           "resource is tainted; replacement required",
 	"replace_by_request":                "replacement was explicitly requested with -replace",
 	"replace_by_triggers":               "a replace_triggered_by dependency changed",
-	"delete_because_no_resource_config": "the resource block was removed from configuration — if you only renamed or moved it, use a moved block instead",
+	"delete_because_no_resource_config": "resource block removed from configuration; verify moved block if renamed",
 	"delete_because_wrong_repetition":   "the count/for_each key for this instance no longer exists",
 	"delete_because_count_index":        "count was reduced below this instance index",
 	"delete_because_each_key":           "this for_each key was removed",
@@ -148,9 +177,16 @@ var reasonText = map[string]string{
 	"read_because_dependency_pending":   "data source depends on a resource that is changing",
 }
 
-// Summarize parses plan JSON. env is the environment name (may be empty);
-// a prod-like env or address escalates deletes/replacements to HIGH risk.
+// Summarize parses plan JSON with default heuristics only.
 func Summarize(data []byte, env string) (Summary, error) {
+	return SummarizeWithPolicy(data, env, policy.Policy{})
+}
+
+// SummarizeWithPolicy parses plan JSON and applies policy rules on top
+// of the default heuristics. env is the environment name (may be
+// empty); a prod-like env, address or policy prod pattern escalates
+// deletes/replacements to HIGH risk, as does a protected type/address.
+func SummarizeWithPolicy(data []byte, env string, pol policy.Policy) (Summary, error) {
 	var raw rawPlan
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return Summary{}, fmt.Errorf("could not parse plan JSON: %w", err)
@@ -190,12 +226,17 @@ func Summarize(data []byte, env string) (Summary, error) {
 		switch action {
 		case "delete", "replace":
 			ch.Risk = Medium
+			if pol.IsProtected(rc.Type, rc.Address) {
+				ch.Risk = High
+				ch.Reasons = append(ch.Reasons,
+					"protected by policy (.tofuflow.yaml)")
+			}
 			if isStateful(rc.Type) {
 				ch.Risk = High
 				ch.Reasons = append(ch.Reasons,
 					"stateful resource; "+action+" risks data loss and downtime")
 			}
-			if prodEnv || looksProd(rc.Address) {
+			if prodEnv || looksProd(rc.Address) || pol.MatchesProd(env, rc.Address) {
 				ch.Risk = High
 				ch.Reasons = append(ch.Reasons, "production environment")
 			}
@@ -205,7 +246,7 @@ func Summarize(data []byte, env string) (Summary, error) {
 		sum.Changes = append(sum.Changes, ch)
 	}
 
-	if sum.Destroys() > 5 && sum.Risk != High {
+	if sum.Destroys() > pol.MaxDestroyLimit() {
 		// Many destroys at once deserve a second pair of eyes even when
 		// each one looks harmless on its own.
 		for i := range sum.Changes {
@@ -214,6 +255,11 @@ func Summarize(data []byte, env string) (Summary, error) {
 				sum.Changes[i].Reasons = append(sum.Changes[i].Reasons,
 					"part of a large destroy/replace batch")
 			}
+		}
+		if pol.MaxDestroys != nil {
+			sum.PolicyViolations = append(sum.PolicyViolations, fmt.Sprintf(
+				"destroy/replace count %d exceeds policy max_destroys %d",
+				sum.Destroys(), *pol.MaxDestroys))
 		}
 	}
 
@@ -236,7 +282,7 @@ func Summarize(data []byte, env string) (Summary, error) {
 		sum.Drift = append(sum.Drift, Change{
 			Address: rd.Address, Action: "drifted", Risk: Medium,
 			Attributes: diffAttributes(rd.Change),
-			Reasons:    []string{"modified outside OpenTofu since last apply"},
+			Reasons:    []string{"modified outside OpenTofu/Terraform since last apply"},
 		})
 	}
 	sum.Headline = headline(sum)
@@ -287,8 +333,8 @@ var noiseKeys = map[string]bool{"id": true, "arn": true, "self_link": true}
 // Sensitive values are masked; unknown values say so.
 func diffAttributes(c rawChange) []AttrChange {
 	var out []AttrChange
-	var walk func(path string, before, after, unknown, sensitive any, depth int)
-	walk = func(path string, before, after, unknown, sensitive any, depth int) {
+	var walk func(path string, before, after, unknown, beforeSensitive, afterSensitive any, depth int)
+	walk = func(path string, before, after, unknown, beforeSensitive, afterSensitive any, depth int) {
 		if len(out) >= 12 {
 			return
 		}
@@ -315,7 +361,7 @@ func diffAttributes(c rawChange) []AttrChange {
 				if path != "" {
 					child = path + "." + k
 				}
-				walk(child, bMap[k], aMap[k], childOf(unknown, k), childOf(sensitive, k), depth+1)
+				walk(child, bMap[k], aMap[k], childOf(unknown, k), childOf(beforeSensitive, k), childOf(afterSensitive, k), depth+1)
 			}
 			return
 		}
@@ -323,7 +369,9 @@ func diffAttributes(c rawChange) []AttrChange {
 		if !isUnknown && fmt.Sprintf("%#v", before) == fmt.Sprintf("%#v", after) {
 			return
 		}
-		isSensitive := sensitive == true
+		// Sensitive on either side masks both: a removed sensitive
+		// attribute must not leak its before value.
+		isSensitive := beforeSensitive == true || afterSensitive == true
 		ac := AttrChange{Path: path, Sensitive: isSensitive}
 		ac.Before = formatValue(before, isSensitive)
 		if isUnknown {
@@ -333,11 +381,7 @@ func diffAttributes(c rawChange) []AttrChange {
 		}
 		out = append(out, ac)
 	}
-	sensitive := c.AfterSensitive
-	if sensitive == nil {
-		sensitive = c.BeforeSensitive
-	}
-	walk("", c.Before, c.After, c.AfterUnknown, sensitive, 0)
+	walk("", c.Before, c.After, c.AfterUnknown, c.BeforeSensitive, c.AfterSensitive, 0)
 	return out
 }
 

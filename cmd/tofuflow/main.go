@@ -1,10 +1,17 @@
+// Command tofuflow runs the OpenTofu/Terraform plan workflow:
+// fmt, init, validate, saved plan, structured impact summary with
+// risk gate. Scope ends at the plan; apply is performed directly
+// against the saved plan file.
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 
 	"github.com/Satya-jit/tofu-flow/internal/flow"
 	"github.com/Satya-jit/tofu-flow/internal/plan"
@@ -63,14 +70,18 @@ func run(args []string) int {
 		fmt.Fprintf(os.Stderr, "%v\n\n%s", err, usage)
 		return 2
 	}
+	// Ctrl+C / SIGTERM cancels the context, which terminates the
+	// running tofu/terraform child instead of orphaning it.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 	switch cmd {
 	case "help":
 		fmt.Print(usage)
 		return 0
 	case "check":
-		err = flow.Check(opts)
+		err = flow.Check(ctx, opts)
 	case "plan":
-		_, err = flow.Plan(opts)
+		_, err = flow.Plan(ctx, opts)
 	}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "\ntofuflow: %v\n", err)
@@ -146,7 +157,7 @@ func parseArgs(args []string) (string, flow.Options, error) {
 			if v, err = next(); err == nil {
 				var level plan.Risk
 				if level, err = plan.ParseRisk(v); err == nil {
-					opts.FailOn = string(level)
+					opts.FailOn = level
 				} else {
 					err = fmt.Errorf("invalid --fail-on value: %w", err)
 				}

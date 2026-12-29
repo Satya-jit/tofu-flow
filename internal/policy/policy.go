@@ -6,7 +6,10 @@
 package policy
 
 import (
+	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
@@ -25,6 +28,8 @@ const FileName = ".tofuflow.yaml"
 // to HIGH risk when the policy does not set max_destroys.
 const DefaultMaxDestroys = 5
 
+// Policy is the parsed .tofuflow.yaml rule set. The zero value is a
+// valid policy: default heuristics only, no gate, no violations.
 type Policy struct {
 	// FailOn is the risk threshold (LOW, MEDIUM or HIGH) at or above
 	// which the risk gate fails. Empty means no gate from policy.
@@ -91,22 +96,22 @@ func Load(dir string) (Policy, bool, error) {
 // returns found=false and no error; callers that require the file
 // (an explicit --policy flag) check found themselves.
 func LoadFile(filePath string) (Policy, bool, error) {
-	info, err := os.Stat(filePath)
-	if os.IsNotExist(err) {
+	// Single open + bounded read: no stat/read race, and an oversized
+	// or growing file cannot exhaust memory.
+	f, err := os.Open(filePath) //nolint:gosec // path is operator-supplied configuration
+	if errors.Is(err, fs.ErrNotExist) {
 		return Policy{}, false, nil
 	}
 	if err != nil {
 		return Policy{}, false, fmt.Errorf("could not read policy file %s: %w", filePath, err)
 	}
-	if info.Size() > maxPolicyBytes {
+	defer f.Close() //nolint:errcheck // read-only handle; close error is not actionable
+	data, err := io.ReadAll(io.LimitReader(f, maxPolicyBytes+1))
+	if err != nil {
+		return Policy{}, true, fmt.Errorf("could not read policy file %s: %w", filePath, err)
+	}
+	if len(data) > maxPolicyBytes {
 		return Policy{}, true, fmt.Errorf("invalid policy file %s: file exceeds %d bytes", filePath, maxPolicyBytes)
-	}
-	data, err := os.ReadFile(filePath)
-	if os.IsNotExist(err) {
-		return Policy{}, false, nil
-	}
-	if err != nil {
-		return Policy{}, false, fmt.Errorf("could not read policy file %s: %w", filePath, err)
 	}
 	p, err := Parse(data)
 	if err != nil {

@@ -2,6 +2,7 @@ package flow
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -105,7 +106,7 @@ const dangerPlan = `{"resource_changes":[{"address":"google_sql_database_instanc
 func TestPlanPresentsAndSavesSummary(t *testing.T) {
 	opts, dir := setup(t, dangerPlan)
 	opts.Env = "prod"
-	result, err := Plan(opts)
+	result, err := Plan(context.Background(), opts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -129,7 +130,7 @@ func TestPlanStopsBeforeApply(t *testing.T) {
 	// The fake tofu records apply calls by failing if the plan file is
 	// consumed; Plan must leave the saved plan untouched for the user.
 	opts, dir := setup(t, createPlan)
-	if _, err := Plan(opts); err != nil {
+	if _, err := Plan(context.Background(), opts); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(filepath.Join(dir, ".tofuflow", "tfplan")); err != nil {
@@ -160,8 +161,8 @@ func TestPresentColour(t *testing.T) {
 func TestGateFailOn(t *testing.T) {
 	opts, dir := setup(t, dangerPlan)
 	opts.Env = "prod"
-	opts.FailOn = "HIGH"
-	result, err := Plan(opts)
+	opts.FailOn = plan.High
+	result, err := Plan(context.Background(), opts)
 	var gate *GateError
 	if !errors.As(err, &gate) {
 		t.Fatalf("err = %v, want GateError", err)
@@ -177,14 +178,14 @@ func TestGateFailOn(t *testing.T) {
 
 func TestGatePassesBelowThreshold(t *testing.T) {
 	opts, _ := setup(t, createPlan)
-	opts.FailOn = "MEDIUM"
-	if _, err := Plan(opts); err != nil {
+	opts.FailOn = plan.Medium
+	if _, err := Plan(context.Background(), opts); err != nil {
 		t.Fatalf("LOW plan under MEDIUM threshold must pass: %v", err)
 	}
 	opts2, _ := setup(t, createPlan)
-	opts2.FailOn = "LOW"
+	opts2.FailOn = plan.Low
 	var gate *GateError
-	if _, err := Plan(opts2); !errors.As(err, &gate) {
+	if _, err := Plan(context.Background(), opts2); !errors.As(err, &gate) {
 		t.Fatalf("LOW plan at LOW threshold must fail gate, err=%v", err)
 	}
 }
@@ -199,7 +200,7 @@ func TestPolicyFileGateAndViolations(t *testing.T) {
 		[]byte(policyYAML), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	result, err := Plan(opts)
+	result, err := Plan(context.Background(), opts)
 	var gate *GateError
 	if !errors.As(err, &gate) {
 		t.Fatalf("err = %v, want GateError from policy violation", err)
@@ -225,13 +226,13 @@ func TestPolicyFailOnAndFlagOverride(t *testing.T) {
 		t.Fatal(err)
 	}
 	var gate *GateError
-	if _, err := Plan(opts); !errors.As(err, &gate) {
+	if _, err := Plan(context.Background(), opts); !errors.As(err, &gate) {
 		t.Fatalf("policy fail_on must gate, err=%v", err)
 	}
 	// Flag threshold is evaluated the same way; an invalid value is a
 	// hard error before planning.
-	opts.FailOn = "CRITICAL"
-	if _, err := Plan(opts); err == nil || errors.As(err, &gate) {
+	opts.FailOn = plan.Risk("CRITICAL")
+	if _, err := Plan(context.Background(), opts); err == nil || errors.As(err, &gate) {
 		t.Fatalf("invalid fail-on must be a plain error, got %v", err)
 	}
 }
@@ -242,7 +243,7 @@ func TestInvalidPolicyIsHardError(t *testing.T) {
 		[]byte("bogus_key: 1\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := Plan(opts); err == nil {
+	if _, err := Plan(context.Background(), opts); err == nil {
 		t.Fatal("invalid policy must fail before planning")
 	}
 	if _, err := os.Stat(filepath.Join(dir, ".tofuflow", "tfplan")); !os.IsNotExist(err) {
@@ -251,7 +252,7 @@ func TestInvalidPolicyIsHardError(t *testing.T) {
 	// Explicit --policy path that does not exist is also an error.
 	opts2, _ := setup(t, createPlan)
 	opts2.PolicyPath = filepath.Join(dir, "missing.yaml")
-	if _, err := Plan(opts2); err == nil {
+	if _, err := Plan(context.Background(), opts2); err == nil {
 		t.Fatal("missing explicit policy file must error")
 	}
 }
@@ -350,7 +351,7 @@ func TestSensitiveValuesMaskedInAllOutputs(t *testing.T) {
 	    "after_sensitive":{"password":true,"settings":{"api_key":true},"generated":true}}}]}`
 	opts, dir := setup(t, secretPlan)
 	opts.Env = "prod"
-	if _, err := Plan(opts); err != nil {
+	if _, err := Plan(context.Background(), opts); err != nil {
 		t.Fatal(err)
 	}
 	secrets := []string{"before-secret-1", "nested-secret-2", "removed-secret-3",
@@ -381,5 +382,24 @@ func TestSensitiveValuesMaskedInAllOutputs(t *testing.T) {
 	if info, err := os.Stat(filepath.Join(dir, ".tofuflow")); err != nil ||
 		info.Mode().Perm() != 0o700 {
 		t.Fatalf(".tofuflow perms = %v err=%v", info.Mode().Perm(), err)
+	}
+}
+
+// TestPlanContextCancelled proves a cancelled context stops the run
+// with a wrapped context error instead of hanging or succeeding.
+func TestPlanContextCancelled(t *testing.T) {
+	opts, _ := setup(t, createPlan)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err := Plan(ctx, opts)
+	if err == nil {
+		t.Fatal("cancelled context must fail the plan")
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("error should wrap context.Canceled, got: %v", err)
+	}
+	var gate *GateError
+	if errors.As(err, &gate) {
+		t.Fatalf("cancellation must not surface as a gate error: %v", err)
 	}
 }

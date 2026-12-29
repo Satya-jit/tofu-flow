@@ -42,36 +42,14 @@ func Markdown(s plan.Summary, env, bin string) string {
 		b.WriteString("\n")
 	}
 
-	groups := []struct {
-		title   string
-		actions []string
-		open    bool
-	}{
-		{"Destroy", []string{"delete"}, true},
-		{"Replace", []string{"replace"}, true},
-		{"Update in place", []string{"update"}, false},
-		{"Create", []string{"create"}, false},
-		{"Other", []string{"forget", "read"}, false},
-	}
-	for _, g := range groups {
-		var changes []plan.Change
-		for _, ch := range s.Changes {
-			for _, a := range g.actions {
-				if ch.Action == a {
-					changes = append(changes, ch)
-				}
-			}
-		}
-		if len(changes) == 0 {
-			continue
-		}
+	for _, g := range groupChanges(s) {
 		open := ""
-		if g.open {
+		if g.group.openByDefault {
 			open = " open"
 		}
 		fmt.Fprintf(&b, "<details%s>\n<summary><strong>%s</strong> (%d)</summary>\n\n",
-			open, g.title, len(changes))
-		for _, ch := range changes {
+			open, g.group.title, len(g.changes))
+		for _, ch := range g.changes {
 			writeChangeMD(&b, ch)
 		}
 		b.WriteString("</details>\n\n")

@@ -16,6 +16,19 @@
 - OpenTofu and Terraform in one tool: when `--bin` is not set, tofuflow
   auto-detects `tofu` first, then `terraform`, and errors clearly when
   neither is on PATH. Explicit `--bin` always wins.
+- Toolchain: language level moved from end-of-life Go 1.24 to
+  Go 1.26 (oldest supported line); builds and releases use the
+  latest patched toolchain go1.27.5 via the go.mod `toolchain`
+  directive. CI tests both Go 1.26 and 1.27.5 across
+  Linux/macOS/Windows. Verified against OpenTofu 1.13.13 and
+  Terraform 1.17.3.
+- Hardening: Ctrl+C/SIGTERM cancels the running tofu/terraform child
+  (context-aware execution, no orphaned processes); summary artifact
+  and saved-plan permission failures are hard errors instead of being
+  silently ignored; policy file read is single-handle and
+  size-bounded; strict golangci-lint configuration, fuzz targets for
+  the policy parser and plan summariser, and exported-symbol
+  documentation enforced by lint.
 - Security: the GitHub Action verifies the release binary SHA-256
   against `checksums.txt` before executing (fail closed); third-party
   actions pinned to commit SHAs; sensitive masking audited across all

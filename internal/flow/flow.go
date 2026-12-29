@@ -7,7 +7,9 @@ package flow
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -20,26 +22,42 @@ import (
 	"github.com/Satya-jit/tofu-flow/internal/policy"
 )
 
+// Options configures a Check or Plan run. The zero value is valid:
+// current directory, auto-detected binary, default policy lookup.
 type Options struct {
-	Dir           string
-	Bin           string // tofu or terraform (path or name)
-	Env           string
-	VarFiles      []string
-	Vars          []string
+	// Dir is the OpenTofu/Terraform working directory (default ".").
+	Dir string
+	// Bin is the tofu or terraform binary (path or name). Empty
+	// auto-detects: tofu preferred, terraform fallback.
+	Bin string
+	// Env is the environment name for risk assessment, e.g. "prod".
+	// Empty falls back to the current workspace name.
+	Env string
+	// VarFiles are -var-file arguments, in order.
+	VarFiles []string
+	// Vars are -var KEY=VALUE arguments, in order.
+	Vars []string
+	// ExtraPlanArgs are passed through to the plan command verbatim.
 	ExtraPlanArgs []string
-	SkipInit      bool
-	SkipFmt       bool
-	LockTimeout   string
-	NoColor       bool
-	// FailOn is the risk gate threshold (LOW, MEDIUM or HIGH). Empty
-	// falls back to the policy file's fail_on; both empty disables
-	// the threshold gate (policy violations still fail).
-	FailOn string
+	// SkipInit skips the init step.
+	SkipInit bool
+	// SkipFmt skips the fmt check step.
+	SkipFmt bool
+	// LockTimeout is the state lock timeout (default "5m").
+	LockTimeout string
+	// NoColor disables colour output (NO_COLOR is also honoured).
+	NoColor bool
+	// FailOn is the risk gate threshold. Empty falls back to the
+	// policy file's fail_on; both empty disables the threshold gate
+	// (policy violations still fail).
+	FailOn plan.Risk
 	// PolicyPath overrides the policy file location. Empty means
 	// <dir>/.tofuflow.yaml, loaded when present.
 	PolicyPath string
-	Out        io.Writer
-	Now        func() time.Time
+	// Out receives step output and the summary (default os.Stdout).
+	Out io.Writer
+	// Now supplies timestamps; injectable for tests.
+	Now func() time.Time
 	// LookPath resolves a binary name on PATH; injectable for tests.
 	// Defaults to exec.LookPath.
 	LookPath func(string) (string, error)
@@ -50,8 +68,12 @@ type Options struct {
 // summaries are still written; only the exit status signals failure.
 // main maps it to exit code 3.
 type GateError struct {
-	Risk       plan.Risk
-	Threshold  string // empty when only violations triggered the gate
+	// Risk is the assessed plan risk.
+	Risk plan.Risk
+	// Threshold is the fail-on level that was met or exceeded; empty
+	// when only policy violations triggered the gate.
+	Threshold plan.Risk
+	// Violations lists the policy limits the plan exceeded.
 	Violations []string
 }
 
@@ -143,24 +165,38 @@ type Result struct {
 	Summary   plan.Summary `json:"summary"`
 }
 
-func (o Options) run(args ...string) (int, error) {
-	cmd := exec.Command(o.Bin, args...)
+// command builds a child process bound to ctx: cancelling ctx (for
+// example Ctrl+C in main) terminates the child instead of orphaning
+// it. Stdin is deliberately not inherited; every command runs with
+// -input=false so a run can never block on a prompt. WaitDelay bounds
+// shutdown if a grandchild keeps the output pipes open.
+func (o Options) command(ctx context.Context, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, o.Bin, args...)
 	cmd.Dir = o.Dir
+	cmd.WaitDelay = 5 * time.Second
+	return cmd
+}
+
+func (o Options) run(ctx context.Context, args ...string) (int, error) {
+	cmd := o.command(ctx, args...)
 	cmd.Stdout = o.Out
 	cmd.Stderr = o.Out
 	err := cmd.Run()
 	if err == nil {
 		return 0, nil
 	}
-	if exit, ok := err.(*exec.ExitError); ok {
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return 1, fmt.Errorf("%s %s interrupted: %w", o.Bin, args[0], ctxErr)
+	}
+	var exit *exec.ExitError
+	if errors.As(err, &exit) {
 		return exit.ExitCode(), nil
 	}
-	return 1, fmt.Errorf("could not run %s: %w (is OpenTofu installed and on PATH?)", o.Bin, err)
+	return 1, fmt.Errorf("could not run %s: %w (is OpenTofu or Terraform installed and on PATH?)", o.Bin, err)
 }
 
-func (o Options) capture(args ...string) (string, int, error) {
-	cmd := exec.Command(o.Bin, args...)
-	cmd.Dir = o.Dir
+func (o Options) capture(ctx context.Context, args ...string) (string, int, error) {
+	cmd := o.command(ctx, args...)
 	var buf bytes.Buffer
 	cmd.Stdout = &buf
 	cmd.Stderr = &buf
@@ -168,7 +204,11 @@ func (o Options) capture(args ...string) (string, int, error) {
 	if err == nil {
 		return buf.String(), 0, nil
 	}
-	if exit, ok := err.(*exec.ExitError); ok {
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return buf.String(), 1, fmt.Errorf("%s %s interrupted: %w", o.Bin, args[0], ctxErr)
+	}
+	var exit *exec.ExitError
+	if errors.As(err, &exit) {
 		return buf.String(), exit.ExitCode(), nil
 	}
 	return "", 1, fmt.Errorf("could not run %s: %w", o.Bin, err)
@@ -176,7 +216,14 @@ func (o Options) capture(args ...string) (string, int, error) {
 
 func (o Options) step(n, total int, title string) {
 	c := palette{o.colorEnabled()}
-	fmt.Fprintf(o.Out, "\n%s %s\n", c.dim(fmt.Sprintf("[%d/%d]", n, total)), c.cyan(title))
+	o.printf("\n%s %s\n", c.dim(fmt.Sprintf("[%d/%d]", n, total)), c.cyan(title))
+}
+
+// printf writes progress output on a best-effort basis: a broken
+// output pipe must not fail a plan whose artifacts are written and
+// error-checked separately (see writeSummaries).
+func (o Options) printf(format string, args ...any) {
+	writef(o.Out, format, args...)
 }
 
 // HintFor adds remediation guidance for common OpenTofu failures.
@@ -223,36 +270,37 @@ func (o *Options) resolveBin() error {
 	return fmt.Errorf("neither tofu nor terraform found on PATH; install OpenTofu or Terraform, or pass --bin")
 }
 
-// Check runs fmt + init + validate.
-func Check(o Options) error {
+// Check runs fmt + init + validate. Cancelling ctx terminates the
+// running child process.
+func Check(ctx context.Context, o Options) error {
 	o.defaults()
 	if err := o.resolveBin(); err != nil {
 		return err
 	}
-	return o.check(o.checkSteps())
+	return o.check(ctx, o.checkSteps())
 }
 
-func (o Options) check(total int) error {
+func (o Options) check(ctx context.Context, total int) error {
 	n := 0
 	if !o.SkipFmt {
 		n++
 		o.step(n, total, "fmt check")
-		out, code, err := o.capture("fmt", "-check", "-recursive")
+		out, code, err := o.capture(ctx, "fmt", "-check", "-recursive")
 		if err != nil {
-			return err
+			return fmt.Errorf("fmt check: %w", err)
 		}
 		if code != 0 {
-			fmt.Fprintln(o.Out, out)
+			o.printf("%s\n", out)
 			return fmt.Errorf("unformatted files listed above; run: %s fmt -recursive", o.Bin)
 		}
-		fmt.Fprintln(o.Out, "  ok")
+		o.printf("  ok\n")
 	}
 	if !o.SkipInit {
 		n++
 		o.step(n, total, "init")
-		code, err := o.run("init", "-input=false")
+		code, err := o.run(ctx, "init", "-input=false")
 		if err != nil {
-			return err
+			return fmt.Errorf("init: %w", err)
 		}
 		if code != 0 {
 			return fmt.Errorf("init failed — see output above")
@@ -260,9 +308,9 @@ func (o Options) check(total int) error {
 	}
 	n++
 	o.step(n, total, "validate")
-	out, code, err := o.capture("validate", "-json")
+	out, code, err := o.capture(ctx, "validate", "-json")
 	if err != nil {
-		return err
+		return fmt.Errorf("validate: %w", err)
 	}
 	var result struct {
 		Valid       bool `json:"valid"`
@@ -284,21 +332,21 @@ func (o Options) check(total int) error {
 			if d.Range != nil {
 				loc = fmt.Sprintf(" (%s:%d)", d.Range.Filename, d.Range.Start.Line)
 			}
-			fmt.Fprintf(o.Out, "  %s: %s%s\n", strings.ToUpper(d.Severity), d.Summary, loc)
+			o.printf("  %s: %s%s\n", strings.ToUpper(d.Severity), d.Summary, loc)
 			if d.Detail != "" {
-				fmt.Fprintf(o.Out, "    %s\n", d.Detail)
+				o.printf("    %s\n", d.Detail)
 			}
 		}
 	}
 	if code != 0 || !result.Valid {
 		return fmt.Errorf("validation failed; plan not generated")
 	}
-	fmt.Fprintln(o.Out, "  configuration valid")
+	o.printf("  configuration valid\n")
 	return nil
 }
 
-func (o Options) workspace() string {
-	out, code, err := o.capture("workspace", "show")
+func (o Options) workspace(ctx context.Context) string {
+	out, code, err := o.capture(ctx, "workspace", "show")
 	if err != nil || code != 0 {
 		return "default"
 	}
@@ -309,50 +357,29 @@ func (o Options) workspace() string {
 // changes grouped by action as colour-coded tables with attribute detail.
 func Present(out io.Writer, s plan.Summary, color bool) {
 	c := palette{color}
-	fmt.Fprintf(out, "\n%s\n  %s\n", c.bold("Plan summary"), s.Headline)
-	fmt.Fprintf(out, "  Risk: %s\n", c.risk(s.Risk))
-	fmt.Fprintf(out, "  %s create %d   %s update %d   %s replace %d   %s delete %d   %s unchanged %d\n",
+	writef(out, "\n%s\n  %s\n", c.bold("Plan summary"), s.Headline)
+	writef(out, "  Risk: %s\n", c.risk(s.Risk))
+	writef(out, "  %s create %d   %s update %d   %s replace %d   %s delete %d   %s unchanged %d\n",
 		c.green("+"), s.Counts["create"],
 		c.yellow("~"), s.Counts["update"],
 		c.red("-")+"/"+c.green("+"), s.Counts["replace"],
 		c.red("-"), s.Counts["delete"],
 		c.dim("="), s.Unchanged)
 
-	groups := []struct {
-		title   string
-		actions []string
-	}{
-		{"Destroy", []string{"delete"}},
-		{"Replace", []string{"replace"}},
-		{"Update in place", []string{"update"}},
-		{"Create", []string{"create"}},
-		{"Other", []string{"forget", "read"}},
-	}
-	for _, g := range groups {
-		var changes []plan.Change
-		for _, ch := range s.Changes {
-			for _, a := range g.actions {
-				if ch.Action == a {
-					changes = append(changes, ch)
-				}
-			}
-		}
-		if len(changes) == 0 {
-			continue
-		}
-		fmt.Fprintf(out, "\n%s (%d)\n", c.bold(g.title), len(changes))
-		renderTable(out, c, changes)
+	for _, g := range groupChanges(s) {
+		writef(out, "\n%s (%d)\n", c.bold(g.group.title), len(g.changes))
+		renderTable(out, c, g.changes)
 	}
 
 	if len(s.PolicyViolations) > 0 {
-		fmt.Fprintf(out, "\n%s\n", c.bold("Policy violations"))
+		writef(out, "\n%s\n", c.bold("Policy violations"))
 		for _, v := range s.PolicyViolations {
-			fmt.Fprintf(out, "  %s %s\n", c.red("!"), v)
+			writef(out, "  %s %s\n", c.red("!"), v)
 		}
 	}
 
 	if len(s.Drift) > 0 {
-		fmt.Fprintf(out, "\n%s (%d)\n", c.bold("Drift (modified outside OpenTofu/Terraform)"), len(s.Drift))
+		writef(out, "\n%s (%d)\n", c.bold("Drift (modified outside OpenTofu/Terraform)"), len(s.Drift))
 		renderTable(out, c, s.Drift)
 	}
 }
@@ -375,10 +402,12 @@ func (o Options) loadPolicy() (policy.Policy, error) {
 }
 
 // Plan runs checks, writes a saved plan and renders its summary.
-// Apply is out of scope and performed with OpenTofu directly. When
-// the risk gate fails, Plan returns the Result together with a
-// *GateError; summaries are written either way.
-func Plan(o Options) (Result, error) {
+// Apply is out of scope and performed with OpenTofu or Terraform
+// directly. Cancelling ctx terminates the running child process.
+// When the risk gate fails, Plan returns the Result together with a
+// *GateError (match it with errors.As); summaries are written either
+// way.
+func Plan(ctx context.Context, o Options) (Result, error) {
 	o.defaults()
 	if err := o.resolveBin(); err != nil {
 		return Result{}, err
@@ -389,23 +418,16 @@ func Plan(o Options) (Result, error) {
 	if err != nil {
 		return Result{}, err
 	}
-	failOn := o.FailOn
-	if failOn == "" {
-		failOn = pol.FailOn
-	}
-	if failOn != "" {
-		threshold, err := plan.ParseRisk(failOn)
-		if err != nil {
-			return Result{}, fmt.Errorf("invalid fail-on threshold: %w", err)
-		}
-		failOn = string(threshold)
+	failOn, err := o.failOnThreshold(pol)
+	if err != nil {
+		return Result{}, err
 	}
 	total := o.checkSteps() + 2
-	if err := o.check(total); err != nil {
+	if err := o.check(ctx, total); err != nil {
 		return Result{}, err
 	}
 	if err := os.MkdirAll(o.stateDir(), 0o700); err != nil {
-		return Result{}, err
+		return Result{}, fmt.Errorf("create state directory %s: %w", o.stateDir(), err)
 	}
 
 	o.step(total-1, total, "plan")
@@ -418,9 +440,9 @@ func Plan(o Options) (Result, error) {
 		args = append(args, "-var", v)
 	}
 	args = append(args, o.ExtraPlanArgs...)
-	code, err := o.run(args...)
+	code, err := o.run(ctx, args...)
 	if err != nil {
-		return Result{}, err
+		return Result{}, fmt.Errorf("plan: %w", err)
 	}
 	if code == 1 {
 		return Result{}, fmt.Errorf("plan failed — see output above. Nothing was applied")
@@ -428,42 +450,40 @@ func Plan(o Options) (Result, error) {
 	// detailed-exitcode: 0 = no changes, 2 = changes present. Both fine.
 
 	o.step(total, total, "summary")
-	out, code, err := o.capture("show", "-json", ".tofuflow/tfplan")
+	out, code, err := o.capture(ctx, "show", "-json", ".tofuflow/tfplan")
 	if err != nil {
-		return Result{}, err
+		return Result{}, fmt.Errorf("read saved plan: %w", err)
 	}
 	if code != 0 {
-		fmt.Fprintln(o.Out, out)
+		o.printf("%s\n", out)
 		return Result{}, fmt.Errorf("could not read the saved plan back")
 	}
-	ws := o.workspace()
+	ws := o.workspace(ctx)
 	env := o.Env
 	if env == "" && ws != "default" {
 		env = ws
 	}
 	summary, err := plan.SummarizeWithPolicy([]byte(out), env, pol)
 	if err != nil {
-		return Result{}, err
+		return Result{}, fmt.Errorf("summarize plan: %w", err)
 	}
-	// Saved plans can contain sensitive values in plain text.
-	_ = os.Chmod(o.planFile(), 0o600)
+	// Saved plans can contain sensitive values in plain text; a
+	// permissions failure is a hard error, not a warning.
+	if err := os.Chmod(o.planFile(), 0o600); err != nil {
+		return Result{}, fmt.Errorf("restrict saved plan permissions: %w", err)
+	}
 
 	result := Result{
 		CreatedAt: o.Now(), Workspace: ws, Env: env,
 		PlanFile: o.planFile(), Summary: summary,
 	}
-	if data, err := json.MarshalIndent(result, "", "  "); err == nil {
-		_ = os.WriteFile(filepath.Join(o.stateDir(), "summary.json"), data, 0o600)
+	if err := o.writeSummaries(result, env); err != nil {
+		return result, err
 	}
-	var text bytes.Buffer
-	Present(&text, summary, false)
-	_ = os.WriteFile(filepath.Join(o.stateDir(), "summary.txt"), text.Bytes(), 0o600)
-	_ = os.WriteFile(filepath.Join(o.stateDir(), "summary.md"),
-		[]byte(Markdown(summary, env, filepath.Base(o.Bin))), 0o600)
 	Present(o.Out, summary, o.colorEnabled())
 
 	if summary.Total() > 0 {
-		fmt.Fprintf(o.Out, "\nSaved plan: .tofuflow/tfplan\nApply with: %s apply .tofuflow/tfplan\n",
+		o.printf("\nSaved plan: .tofuflow/tfplan\nApply with: %s apply .tofuflow/tfplan\n",
 			filepath.Base(o.Bin))
 	}
 
@@ -473,9 +493,53 @@ func Plan(o Options) (Result, error) {
 	return result, nil
 }
 
-func gateError(s plan.Summary, failOn string) *GateError {
+// failOnThreshold resolves the effective gate threshold: explicit
+// option wins over the policy file. Both are validated.
+func (o Options) failOnThreshold(pol policy.Policy) (plan.Risk, error) {
+	raw := string(o.FailOn)
+	if raw == "" {
+		raw = pol.FailOn
+	}
+	if raw == "" {
+		return "", nil
+	}
+	threshold, err := plan.ParseRisk(raw)
+	if err != nil {
+		return "", fmt.Errorf("invalid fail-on threshold: %w", err)
+	}
+	return threshold, nil
+}
+
+// writeSummaries persists summary.json/txt/md with restricted
+// permissions. Write failures are returned, never silently dropped:
+// CI depends on these artifacts existing.
+func (o Options) writeSummaries(result Result, env string) error {
+	data, err := json.MarshalIndent(result, "", "  ")
+	if err != nil {
+		return fmt.Errorf("encode summary.json: %w", err)
+	}
+	var text bytes.Buffer
+	Present(&text, result.Summary, false)
+	artifacts := []struct {
+		name string
+		data []byte
+	}{
+		{"summary.json", data},
+		{"summary.txt", text.Bytes()},
+		{"summary.md", []byte(Markdown(result.Summary, env, filepath.Base(o.Bin)))},
+	}
+	for _, a := range artifacts {
+		path := filepath.Join(o.stateDir(), a.name)
+		if err := os.WriteFile(path, a.data, 0o600); err != nil {
+			return fmt.Errorf("write %s: %w", path, err)
+		}
+	}
+	return nil
+}
+
+func gateError(s plan.Summary, failOn plan.Risk) *GateError {
 	gate := &GateError{Risk: s.Risk, Violations: s.PolicyViolations}
-	if failOn != "" && plan.Rank(s.Risk) >= plan.Rank(plan.Risk(failOn)) {
+	if failOn != "" && plan.Rank(s.Risk) >= plan.Rank(failOn) {
 		gate.Threshold = failOn
 	}
 	if gate.Threshold == "" && len(gate.Violations) == 0 {

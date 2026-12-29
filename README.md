@@ -226,6 +226,12 @@ chmod +x tofuflow-darwin-arm64
 
 Requires `tofu` or `terraform` on PATH (auto-detected; `--bin` selects explicitly).
 
+Building from source requires a supported Go release (1.26 or 1.27).
+The module language level is Go 1.26 — the oldest supported line, for
+the widest build compatibility — while the `toolchain` directive and
+release pipeline build with the latest patched toolchain (go1.27.5)
+so shipped binaries always carry current security fixes.
+
 ## Security
 
 - **No telemetry, no network calls** in the binary; zero third-party
@@ -257,4 +263,13 @@ Full policy: [SECURITY.md](SECURITY.md).
 ```sh
 make test    # unit + fake-tofu end-to-end tests
 make build
+golangci-lint run ./...   # strict set in .golangci.yml
+go test ./internal/policy/ -run x -fuzz FuzzParse -fuzztime 30s
+go test ./internal/plan/ -run x -fuzz FuzzSummarize -fuzztime 30s
 ```
+
+Code quality gates: gofmt, go vet (Linux + Windows), staticcheck,
+golangci-lint (errcheck, gosec, revive exported-symbol docs,
+errorlint and more), govulncheck, race-enabled tests, and fuzz
+targets for the policy parser and plan summariser. Zero third-party
+runtime dependencies.

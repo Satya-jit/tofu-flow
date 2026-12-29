@@ -8,6 +8,13 @@ import (
 	"github.com/Satya-jit/tofu-flow/internal/plan"
 )
 
+// writef is the renderers' best-effort output helper: terminal and
+// buffer writes cannot fail the run; persisted artifacts are written
+// and error-checked separately in writeSummaries.
+func writef(out io.Writer, format string, args ...any) {
+	_, _ = fmt.Fprintf(out, format, args...)
+}
+
 // actionStyle maps an action to its symbol and colour, matching the
 // symbols OpenTofu/Terraform use in native plan output.
 func actionStyle(c palette, action string) (symbol, label string) {
@@ -57,9 +64,7 @@ func pad(s string, width int) string {
 // wrapText wraps plain text to width, hard-splitting long tokens such as
 // resource addresses.
 func wrapText(s string, width int) []string {
-	if width < 8 {
-		width = 8
-	}
+	width = max(width, 8)
 	var lines []string
 	for _, para := range strings.Split(s, "\n") {
 		words := strings.Fields(para)
@@ -109,19 +114,19 @@ func renderTable(out io.Writer, c palette, changes []plan.Change) {
 			seg(resourceW) + mid + seg(changesW) + right)
 	}
 	row := func(risk, action, resource, changes string) {
-		fmt.Fprintf(out, "%s %s %s %s %s %s %s %s %s\n",
+		writef(out, "%s %s %s %s %s %s %s %s %s\n",
 			c.dim("│"), pad(risk, riskW), c.dim("│"), pad(action, actionW),
 			c.dim("│"), pad(resource, resourceW), c.dim("│"),
 			pad(changes, changesW), c.dim("│"))
 	}
 
-	fmt.Fprintln(out, border("┌", "┬", "┐"))
+	writef(out, "%s\n", border("┌", "┬", "┐"))
 	row(c.cyan("RISK"), c.cyan("ACTION"), c.cyan("RESOURCE"), c.cyan("KEY CHANGES"))
-	fmt.Fprintln(out, border("├", "┼", "┤"))
+	writef(out, "%s\n", border("├", "┼", "┤"))
 
 	for i, ch := range changes {
 		if i > 0 {
-			fmt.Fprintln(out, border("├", "┼", "┤"))
+			writef(out, "%s\n", border("├", "┼", "┤"))
 		}
 		symbol, label := actionStyle(c, ch.Action)
 		actionCell := symbol + " " + label
@@ -148,10 +153,7 @@ func renderTable(out io.Writer, c palette, changes []plan.Change) {
 			}
 		}
 		resourceLines := wrapText(ch.Address, resourceW)
-		height := len(wrapped)
-		if len(resourceLines) > height {
-			height = len(resourceLines)
-		}
+		height := max(len(wrapped), len(resourceLines))
 		for j := 0; j < height; j++ {
 			risk, action, resource, change := "", "", "", ""
 			if j == 0 {
@@ -167,5 +169,5 @@ func renderTable(out io.Writer, c palette, changes []plan.Change) {
 			row(risk, action, resource, change)
 		}
 	}
-	fmt.Fprintln(out, border("└", "┴", "┘"))
+	writef(out, "%s\n", border("└", "┴", "┘"))
 }

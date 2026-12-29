@@ -6,16 +6,21 @@
 package plan
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
-	"sort"
+	"maps"
+	"reflect"
+	"slices"
 	"strings"
 
 	"github.com/Satya-jit/tofu-flow/internal/policy"
 )
 
+// Risk is the assessed impact level of a change or a whole plan.
 type Risk string
 
+// Risk levels, ordered Low < Medium < High (see Rank).
 const (
 	Low    Risk = "LOW"
 	Medium Risk = "MEDIUM"
@@ -36,14 +41,16 @@ func Rank(r Risk) int {
 
 // ParseRisk validates a risk level name (case-insensitive).
 func ParseRisk(s string) (Risk, error) {
-	switch Risk(strings.ToUpper(strings.TrimSpace(s))) {
+	switch r := Risk(strings.ToUpper(strings.TrimSpace(s))); r {
 	case Low, Medium, High:
-		return Risk(strings.ToUpper(strings.TrimSpace(s))), nil
+		return r, nil
 	default:
 		return "", fmt.Errorf("risk level must be LOW, MEDIUM or HIGH, got %q", s)
 	}
 }
 
+// AttrChange is one flattened attribute-level before/after change.
+// Sensitive values are masked before they reach this type.
 type AttrChange struct {
 	Path      string `json:"path"`
 	Before    string `json:"before"`
@@ -51,6 +58,7 @@ type AttrChange struct {
 	Sensitive bool   `json:"sensitive,omitempty"`
 }
 
+// Change is one resource change with its assessed risk.
 type Change struct {
 	Address      string       `json:"address"`
 	Action       string       `json:"action"` // create, update, delete, replace, read, forget
@@ -60,6 +68,7 @@ type Change struct {
 	Attributes   []AttrChange `json:"attributes,omitempty"`
 }
 
+// Summary is the structured impact assessment of one saved plan.
 type Summary struct {
 	Risk      Risk           `json:"risk"`
 	Headline  string         `json:"headline"`
@@ -72,10 +81,12 @@ type Summary struct {
 	PolicyViolations []string `json:"policy_violations,omitempty"`
 }
 
+// Destroys returns the delete+replace count.
 func (s Summary) Destroys() int {
 	return s.Counts["delete"] + s.Counts["replace"]
 }
 
+// Total returns the number of resource changes in the plan.
 func (s Summary) Total() int {
 	n := 0
 	for _, c := range s.Counts {
@@ -120,25 +131,19 @@ var statefulHints = []string{
 
 func isStateful(resourceType string) bool {
 	t := strings.ToLower(resourceType)
-	for _, h := range statefulHints {
-		if strings.Contains(t, h) {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(statefulHints, func(hint string) bool {
+		return strings.Contains(t, hint)
+	})
 }
 
 func looksProd(s string) bool {
 	// Token match, so "delivery" or "olive" do not read as production.
 	tokens := strings.FieldsFunc(strings.ToLower(s), func(r rune) bool {
-		return !(r >= 'a' && r <= 'z') && !(r >= '0' && r <= '9')
+		return (r < 'a' || r > 'z') && (r < '0' || r > '9')
 	})
-	for _, tok := range tokens {
-		if tok == "prod" || tok == "production" || tok == "live" {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(tokens, func(tok string) bool {
+		return tok == "prod" || tok == "production" || tok == "live"
+	})
 }
 
 func actionName(actions []string) string {
@@ -263,15 +268,14 @@ func SummarizeWithPolicy(data []byte, env string, pol policy.Policy) (Summary, e
 		}
 	}
 
-	rank := map[Risk]int{Low: 0, Medium: 1, High: 2}
-	sort.SliceStable(sum.Changes, func(i, j int) bool {
-		if rank[sum.Changes[i].Risk] != rank[sum.Changes[j].Risk] {
-			return rank[sum.Changes[i].Risk] > rank[sum.Changes[j].Risk]
+	slices.SortStableFunc(sum.Changes, func(a, b Change) int {
+		if d := cmp.Compare(Rank(b.Risk), Rank(a.Risk)); d != 0 {
+			return d
 		}
-		return sum.Changes[i].Address < sum.Changes[j].Address
+		return cmp.Compare(a.Address, b.Address)
 	})
 	for _, ch := range sum.Changes {
-		if rank[ch.Risk] > rank[sum.Risk] {
+		if Rank(ch.Risk) > Rank(sum.Risk) {
 			sum.Risk = ch.Risk
 		}
 	}
@@ -302,20 +306,16 @@ func headline(s Summary) string {
 		return "No changes. Infrastructure matches configuration."
 	}
 	var parts []string
-	if n := s.Counts["replace"]; n > 0 {
-		parts = append(parts, plural(n, "replacement"))
-	}
-	if n := s.Counts["delete"]; n > 0 {
-		parts = append(parts, plural(n, "deletion"))
-	}
-	if n := s.Counts["update"]; n > 0 {
-		parts = append(parts, plural(n, "in-place update"))
-	}
-	if n := s.Counts["create"]; n > 0 {
-		parts = append(parts, plural(n, "creation"))
-	}
-	if n := s.Counts["forget"]; n > 0 {
-		parts = append(parts, plural(n, "state removal"))
+	for _, item := range []struct{ action, noun string }{
+		{"replace", "replacement"},
+		{"delete", "deletion"},
+		{"update", "in-place update"},
+		{"create", "creation"},
+		{"forget", "state removal"},
+	} {
+		if n := s.Counts[item.action]; n > 0 {
+			parts = append(parts, plural(n, item.noun))
+		}
 	}
 	text := strings.Join(parts, ", ") + "."
 	if s.Unchanged > 0 {
@@ -341,19 +341,15 @@ func diffAttributes(c rawChange) []AttrChange {
 		bMap, bOK := before.(map[string]any)
 		aMap, aOK := after.(map[string]any)
 		if depth < 3 && (bOK || aOK) && path != "" || depth == 0 && (bOK || aOK) {
-			keys := map[string]bool{}
-			for k := range bMap {
-				keys[k] = true
+			keys := maps.Clone(bMap)
+			if keys == nil {
+				keys = map[string]any{}
 			}
-			for k := range aMap {
-				keys[k] = true
-			}
-			sorted := make([]string, 0, len(keys))
-			for k := range keys {
-				sorted = append(sorted, k)
-			}
-			sort.Strings(sorted)
-			for _, k := range sorted {
+			maps.Copy(keys, aMap)
+			for _, k := range slices.Sorted(maps.Keys(keys)) {
+				if len(out) >= 12 {
+					return
+				}
 				if depth == 0 && noiseKeys[k] {
 					continue
 				}
@@ -366,7 +362,7 @@ func diffAttributes(c rawChange) []AttrChange {
 			return
 		}
 		isUnknown := unknown == true
-		if !isUnknown && fmt.Sprintf("%#v", before) == fmt.Sprintf("%#v", after) {
+		if !isUnknown && reflect.DeepEqual(before, after) {
 			return
 		}
 		// Sensitive on either side masks both: a removed sensitive
@@ -403,8 +399,8 @@ func formatValue(v any, sensitive bool) string {
 	case nil:
 		return "(none)"
 	case string:
-		if len(t) > 48 {
-			return fmt.Sprintf("%q…", t[:45])
+		if r := []rune(t); len(r) > 48 {
+			return fmt.Sprintf("%q…", string(r[:45]))
 		}
 		return fmt.Sprintf("%q", t)
 	case []any:

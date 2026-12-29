@@ -1,0 +1,7 @@
+/tofuflow
+.tofuflow/
+*.tfplan
+dist/
+tofuflow-darwin-*
+tofuflow-linux-*
+tofuflow-windows-*

@@ -1,0 +1,373 @@
+// Package plan turns `tofu show -json` output into a plain-English,
+// risk-ranked summary. It never prints attribute values, only addresses
+// and attribute names, so summaries are safe to paste into a PR.
+package plan
+
+import (
+	"encoding/json"
+	"fmt"
+	"sort"
+	"strings"
+)
+
+type Risk string
+
+const (
+	Low    Risk = "LOW"
+	Medium Risk = "MEDIUM"
+	High   Risk = "HIGH"
+)
+
+type AttrChange struct {
+	Path      string `json:"path"`
+	Before    string `json:"before"`
+	After     string `json:"after"`
+	Sensitive bool   `json:"sensitive,omitempty"`
+}
+
+type Change struct {
+	Address      string       `json:"address"`
+	Action       string       `json:"action"` // create, update, delete, replace, read, forget
+	Risk         Risk         `json:"risk"`
+	Reasons      []string     `json:"reasons,omitempty"`
+	ReplacePaths []string     `json:"replace_paths,omitempty"`
+	Attributes   []AttrChange `json:"attributes,omitempty"`
+}
+
+type Summary struct {
+	Risk      Risk           `json:"risk"`
+	Headline  string         `json:"headline"`
+	Counts    map[string]int `json:"counts"`
+	Unchanged int            `json:"unchanged"`
+	Changes   []Change       `json:"changes"`
+	Drift     []Change       `json:"drift,omitempty"`
+}
+
+func (s Summary) Destroys() int {
+	return s.Counts["delete"] + s.Counts["replace"]
+}
+
+func (s Summary) Total() int {
+	n := 0
+	for _, c := range s.Counts {
+		n += c
+	}
+	return n
+}
+
+type rawPlan struct {
+	Errored         bool `json:"errored"`
+	ResourceChanges []struct {
+		Address      string    `json:"address"`
+		Type         string    `json:"type"`
+		Mode         string    `json:"mode"`
+		ActionReason string    `json:"action_reason"`
+		Change       rawChange `json:"change"`
+	} `json:"resource_changes"`
+	ResourceDrift []struct {
+		Address string    `json:"address"`
+		Type    string    `json:"type"`
+		Change  rawChange `json:"change"`
+	} `json:"resource_drift"`
+}
+
+type rawChange struct {
+	Actions         []string            `json:"actions"`
+	Before          any                 `json:"before"`
+	After           any                 `json:"after"`
+	AfterUnknown    any                 `json:"after_unknown"`
+	BeforeSensitive any                 `json:"before_sensitive"`
+	AfterSensitive  any                 `json:"after_sensitive"`
+	ReplacePaths    [][]json.RawMessage `json:"replace_paths"`
+}
+
+// statefulTypes are resource types where delete/replace can lose data.
+var statefulHints = []string{
+	"db_", "_db", "database", "sql", "rds", "aurora", "redis", "elasticache",
+	"bucket", "storage", "volume", "disk", "efs", "fsx", "queue", "sqs",
+	"kafka", "msk", "kms", "key_vault", "secret", "cluster", "node_pool",
+	"zone", "namespace", "persistent", "snapshot", "backup",
+}
+
+func isStateful(resourceType string) bool {
+	t := strings.ToLower(resourceType)
+	for _, h := range statefulHints {
+		if strings.Contains(t, h) {
+			return true
+		}
+	}
+	return false
+}
+
+func looksProd(s string) bool {
+	// Token match, so "delivery" or "olive" do not read as production.
+	tokens := strings.FieldsFunc(strings.ToLower(s), func(r rune) bool {
+		return !(r >= 'a' && r <= 'z') && !(r >= '0' && r <= '9')
+	})
+	for _, tok := range tokens {
+		if tok == "prod" || tok == "production" || tok == "live" {
+			return true
+		}
+	}
+	return false
+}
+
+func actionName(actions []string) string {
+	joined := strings.Join(actions, ",")
+	switch joined {
+	case "create":
+		return "create"
+	case "update":
+		return "update"
+	case "delete":
+		return "delete"
+	case "delete,create", "create,delete":
+		return "replace"
+	case "read":
+		return "read"
+	case "forget":
+		return "forget"
+	case "no-op":
+		return "no-op"
+	default:
+		return joined
+	}
+}
+
+var reasonText = map[string]string{
+	"replace_because_cannot_update":     "the provider cannot change this attribute in place, so the resource must be recreated",
+	"replace_because_tainted":           "resource is tainted; replacement required",
+	"replace_by_request":                "replacement was explicitly requested with -replace",
+	"replace_by_triggers":               "a replace_triggered_by dependency changed",
+	"delete_because_no_resource_config": "the resource block was removed from configuration — if you only renamed or moved it, use a moved block instead",
+	"delete_because_wrong_repetition":   "the count/for_each key for this instance no longer exists",
+	"delete_because_count_index":        "count was reduced below this instance index",
+	"delete_because_each_key":           "this for_each key was removed",
+	"delete_because_no_module":          "the module containing this resource was removed",
+	"read_because_config_unknown":       "data source read deferred to apply",
+	"read_because_dependency_pending":   "data source depends on a resource that is changing",
+}
+
+// Summarize parses plan JSON. env is the environment name (may be empty);
+// a prod-like env or address escalates deletes/replacements to HIGH risk.
+func Summarize(data []byte, env string) (Summary, error) {
+	var raw rawPlan
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return Summary{}, fmt.Errorf("could not parse plan JSON: %w", err)
+	}
+	if raw.Errored {
+		return Summary{}, fmt.Errorf("this plan errored part-way and must not be applied")
+	}
+
+	sum := Summary{Risk: Low, Counts: map[string]int{}}
+	prodEnv := looksProd(env)
+
+	for _, rc := range raw.ResourceChanges {
+		action := actionName(rc.Change.Actions)
+		if action == "no-op" {
+			sum.Unchanged++
+			continue
+		}
+		sum.Counts[action]++
+
+		ch := Change{Address: rc.Address, Action: action, Risk: Low,
+			Attributes: diffAttributes(rc.Change)}
+		for _, path := range rc.Change.ReplacePaths {
+			parts := make([]string, 0, len(path))
+			for _, step := range path {
+				parts = append(parts, strings.Trim(string(step), `"`))
+			}
+			ch.ReplacePaths = append(ch.ReplacePaths, strings.Join(parts, "."))
+		}
+		if len(ch.ReplacePaths) > 0 {
+			ch.Reasons = append(ch.Reasons,
+				"forced by attribute(s): "+strings.Join(ch.ReplacePaths, ", "))
+		}
+		if text, ok := reasonText[rc.ActionReason]; ok {
+			ch.Reasons = append(ch.Reasons, text)
+		}
+
+		switch action {
+		case "delete", "replace":
+			ch.Risk = Medium
+			if isStateful(rc.Type) {
+				ch.Risk = High
+				ch.Reasons = append(ch.Reasons,
+					"stateful resource; "+action+" risks data loss and downtime")
+			}
+			if prodEnv || looksProd(rc.Address) {
+				ch.Risk = High
+				ch.Reasons = append(ch.Reasons, "production environment")
+			}
+		case "update":
+			ch.Risk = Medium
+		}
+		sum.Changes = append(sum.Changes, ch)
+	}
+
+	if sum.Destroys() > 5 && sum.Risk != High {
+		// Many destroys at once deserve a second pair of eyes even when
+		// each one looks harmless on its own.
+		for i := range sum.Changes {
+			if sum.Changes[i].Action == "delete" || sum.Changes[i].Action == "replace" {
+				sum.Changes[i].Risk = High
+				sum.Changes[i].Reasons = append(sum.Changes[i].Reasons,
+					"part of a large destroy/replace batch")
+			}
+		}
+	}
+
+	rank := map[Risk]int{Low: 0, Medium: 1, High: 2}
+	sort.SliceStable(sum.Changes, func(i, j int) bool {
+		if rank[sum.Changes[i].Risk] != rank[sum.Changes[j].Risk] {
+			return rank[sum.Changes[i].Risk] > rank[sum.Changes[j].Risk]
+		}
+		return sum.Changes[i].Address < sum.Changes[j].Address
+	})
+	for _, ch := range sum.Changes {
+		if rank[ch.Risk] > rank[sum.Risk] {
+			sum.Risk = ch.Risk
+		}
+	}
+	for _, rd := range raw.ResourceDrift {
+		if actionName(rd.Change.Actions) == "no-op" {
+			continue
+		}
+		sum.Drift = append(sum.Drift, Change{
+			Address: rd.Address, Action: "drifted", Risk: Medium,
+			Attributes: diffAttributes(rd.Change),
+			Reasons:    []string{"modified outside OpenTofu since last apply"},
+		})
+	}
+	sum.Headline = headline(sum)
+	return sum, nil
+}
+
+func plural(n int, word string) string {
+	if n == 1 {
+		return fmt.Sprintf("1 %s", word)
+	}
+	return fmt.Sprintf("%d %ss", n, word)
+}
+
+// headline summarises plan impact in one line for summaries and PRs.
+func headline(s Summary) string {
+	if s.Total() == 0 {
+		return "No changes. Infrastructure matches configuration."
+	}
+	var parts []string
+	if n := s.Counts["replace"]; n > 0 {
+		parts = append(parts, plural(n, "replacement"))
+	}
+	if n := s.Counts["delete"]; n > 0 {
+		parts = append(parts, plural(n, "deletion"))
+	}
+	if n := s.Counts["update"]; n > 0 {
+		parts = append(parts, plural(n, "in-place update"))
+	}
+	if n := s.Counts["create"]; n > 0 {
+		parts = append(parts, plural(n, "creation"))
+	}
+	if n := s.Counts["forget"]; n > 0 {
+		parts = append(parts, plural(n, "state removal"))
+	}
+	text := strings.Join(parts, ", ") + "."
+	if s.Unchanged > 0 {
+		text += fmt.Sprintf(" %s unchanged.", plural(s.Unchanged, "resource"))
+	}
+	if len(s.Drift) > 0 {
+		text += fmt.Sprintf(" Drift detected on %s.", plural(len(s.Drift), "resource"))
+	}
+	return text
+}
+
+var noiseKeys = map[string]bool{"id": true, "arn": true, "self_link": true}
+
+// diffAttributes flattens before/after into readable attribute changes.
+// Sensitive values are masked; unknown values say so.
+func diffAttributes(c rawChange) []AttrChange {
+	var out []AttrChange
+	var walk func(path string, before, after, unknown, sensitive any, depth int)
+	walk = func(path string, before, after, unknown, sensitive any, depth int) {
+		if len(out) >= 12 {
+			return
+		}
+		bMap, bOK := before.(map[string]any)
+		aMap, aOK := after.(map[string]any)
+		if depth < 3 && (bOK || aOK) && path != "" || depth == 0 && (bOK || aOK) {
+			keys := map[string]bool{}
+			for k := range bMap {
+				keys[k] = true
+			}
+			for k := range aMap {
+				keys[k] = true
+			}
+			sorted := make([]string, 0, len(keys))
+			for k := range keys {
+				sorted = append(sorted, k)
+			}
+			sort.Strings(sorted)
+			for _, k := range sorted {
+				if depth == 0 && noiseKeys[k] {
+					continue
+				}
+				child := k
+				if path != "" {
+					child = path + "." + k
+				}
+				walk(child, bMap[k], aMap[k], childOf(unknown, k), childOf(sensitive, k), depth+1)
+			}
+			return
+		}
+		isUnknown := unknown == true
+		if !isUnknown && fmt.Sprintf("%#v", before) == fmt.Sprintf("%#v", after) {
+			return
+		}
+		isSensitive := sensitive == true
+		ac := AttrChange{Path: path, Sensitive: isSensitive}
+		ac.Before = formatValue(before, isSensitive)
+		if isUnknown {
+			ac.After = "(known after apply)"
+		} else {
+			ac.After = formatValue(after, isSensitive)
+		}
+		out = append(out, ac)
+	}
+	sensitive := c.AfterSensitive
+	if sensitive == nil {
+		sensitive = c.BeforeSensitive
+	}
+	walk("", c.Before, c.After, c.AfterUnknown, sensitive, 0)
+	return out
+}
+
+func childOf(v any, key string) any {
+	if m, ok := v.(map[string]any); ok {
+		return m[key]
+	}
+	if v == true {
+		return true
+	}
+	return nil
+}
+
+func formatValue(v any, sensitive bool) string {
+	if sensitive {
+		return "(sensitive)"
+	}
+	switch t := v.(type) {
+	case nil:
+		return "(none)"
+	case string:
+		if len(t) > 48 {
+			return fmt.Sprintf("%q…", t[:45])
+		}
+		return fmt.Sprintf("%q", t)
+	case []any:
+		return fmt.Sprintf("[%d items]", len(t))
+	case map[string]any:
+		return fmt.Sprintf("{%d keys}", len(t))
+	default:
+		return fmt.Sprintf("%v", t)
+	}
+}

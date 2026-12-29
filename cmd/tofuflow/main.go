@@ -39,7 +39,8 @@ Flags:
   --dir DIR           working directory (default .)
   --bin NAME          tofu or terraform binary (default: auto-detect,
                       tofu preferred, terraform fallback)
-  --env NAME          environment name, e.g. prod (default: workspace)
+  --env NAME          environment name, e.g. prod (default: inferred from
+                      workspace, var-file name or directory name)
   --var-file FILE     variable file, repeatable
   --var KEY=VALUE     variable, repeatable
   --fail-on LEVEL     risk gate: exit 3 when plan risk is at or above

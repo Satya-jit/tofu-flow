@@ -14,7 +14,7 @@ One tool for both: when `--bin` is not set, tofuflow auto-detects
 `--bin tofu` or `--bin terraform` always wins.
 
 ```sh
-tofuflow plan --env prod
+tofuflow plan
 ```
 
 ```
@@ -94,7 +94,8 @@ fallback) and errors clearly when neither is on PATH.
 --dir DIR            working directory (default .)
 --bin NAME           tofu or terraform binary (default: auto-detect,
                      tofu preferred, terraform fallback)
---env NAME           environment name, e.g. prod (default: workspace)
+--env NAME           environment name, e.g. prod (default: inferred from
+                     workspace, var-file name or directory name)
 --var-file FILE      variable file, repeatable
 --var KEY=VALUE      variable, repeatable
 --fail-on LEVEL      risk gate: exit 3 at or above LEVEL (LOW, MEDIUM, HIGH)

@@ -158,9 +158,12 @@ func (o Options) planFile() string { return filepath.Join(o.stateDir(), "tfplan"
 
 // Result is what a plan run produced, for the caller and for summary.json.
 type Result struct {
-	CreatedAt time.Time    `json:"created_at"`
-	Workspace string       `json:"workspace"`
-	Env       string       `json:"env,omitempty"`
+	CreatedAt time.Time `json:"created_at"`
+	Workspace string    `json:"workspace"`
+	Env       string    `json:"env,omitempty"`
+	// EnvSource records how Env was resolved: --env, workspace,
+	// var-file name or directory name. Empty when Env is empty.
+	EnvSource string       `json:"env_source,omitempty"`
 	PlanFile  string       `json:"plan_file"`
 	Summary   plan.Summary `json:"summary"`
 }
@@ -459,10 +462,7 @@ func Plan(ctx context.Context, o Options) (Result, error) {
 		return Result{}, fmt.Errorf("could not read the saved plan back")
 	}
 	ws := o.workspace(ctx)
-	env := o.Env
-	if env == "" && ws != "default" {
-		env = ws
-	}
+	env, envSource := inferEnv(o.Env, ws, o.Dir, o.VarFiles)
 	summary, err := plan.SummarizeWithPolicy([]byte(out), env, pol)
 	if err != nil {
 		return Result{}, fmt.Errorf("summarize plan: %w", err)
@@ -474,11 +474,14 @@ func Plan(ctx context.Context, o Options) (Result, error) {
 	}
 
 	result := Result{
-		CreatedAt: o.Now(), Workspace: ws, Env: env,
+		CreatedAt: o.Now(), Workspace: ws, Env: env, EnvSource: envSource,
 		PlanFile: o.planFile(), Summary: summary,
 	}
 	if err := o.writeSummaries(result, env); err != nil {
 		return result, err
+	}
+	if env != "" {
+		o.printf("\nEnvironment: %s (%s)\n", env, envSource)
 	}
 	Present(o.Out, summary, o.colorEnabled())
 
@@ -519,6 +522,9 @@ func (o Options) writeSummaries(result Result, env string) error {
 		return fmt.Errorf("encode summary.json: %w", err)
 	}
 	var text bytes.Buffer
+	if result.Env != "" {
+		fmt.Fprintf(&text, "\nEnvironment: %s (%s)\n", result.Env, result.EnvSource)
+	}
 	Present(&text, result.Summary, false)
 	artifacts := []struct {
 		name string

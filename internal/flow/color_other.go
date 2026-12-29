@@ -6,4 +6,4 @@ import "os"
 
 // enableVirtualTerminal is a no-op outside Windows: Linux and macOS
 // terminals process ANSI escapes natively.
-func enableVirtualTerminal(f *os.File) {}
+func enableVirtualTerminal(_ *os.File) {}

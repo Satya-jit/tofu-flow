@@ -1,0 +1,57 @@
+# Strict lint set for org adoption: correctness, security and API
+# documentation are enforced, not aspirational. Findings are fixed in
+# code; exclusions below are narrow and justified inline.
+version: "2"
+
+run:
+  timeout: 5m
+
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0
+
+linters:
+  default: none
+  enable:
+    - errcheck # every returned error is handled deliberately
+    - govet
+    - ineffassign
+    - staticcheck
+    - unused
+    - gosec # security: file perms, subprocess, weak patterns
+    - revive # exported-symbol documentation and style
+    - misspell
+    - unconvert
+    - unparam
+    - bodyclose # no HTTP today; guards against regressions
+    - errorlint # errors.Is/As instead of == / type assertions
+    - nilerr
+    - predeclared
+    - wastedassign
+  settings:
+    errcheck:
+      check-type-assertions: true
+    gosec:
+      excludes:
+        # G204: subprocess with variable binary/args is the product
+        # (running tofu/terraform). Arguments are passed as an exec
+        # array, never through a shell; see SECURITY.md.
+        - G204
+    revive:
+      rules:
+        - name: exported
+          arguments: ["checkPrivateReceivers"]
+        - name: package-comments
+        - name: error-return
+        - name: error-strings
+        - name: indent-error-flow
+        - name: superfluous-else
+        - name: unused-parameter
+        - name: unreachable-code
+        - name: redefines-builtin-id
+  exclusions:
+    rules:
+      # Test helpers may ignore cleanup/write errors where failure
+      # would surface as a test failure anyway.
+      - path: _test\.go
+        linters: [errcheck, gosec]

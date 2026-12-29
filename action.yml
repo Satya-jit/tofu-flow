@@ -1,0 +1,158 @@
+name: tofuflow
+description: >-
+  OpenTofu/Terraform plan workflow with structured impact summary,
+  PR markdown and a risk gate for CI.
+author: Satya-jit
+
+inputs:
+  dir:
+    description: Working directory containing the OpenTofu/Terraform configuration
+    required: false
+    default: "."
+  env:
+    description: Environment name passed as --env (e.g. prod)
+    required: false
+    default: ""
+  fail-on:
+    description: Risk gate threshold (LOW, MEDIUM or HIGH); empty uses the policy file
+    required: false
+    default: ""
+  bin:
+    description: tofu or terraform; empty auto-detects (tofu preferred)
+    required: false
+    default: ""
+  version:
+    description: tofuflow release version to download (e.g. v0.2.0), or latest
+    required: false
+    default: latest
+  comment:
+    description: Post or update a PR comment with the plan summary (pull_request events only)
+    required: false
+    default: "false"
+  github-token:
+    description: Token used for the PR comment
+    required: false
+    default: ${{ github.token }}
+
+outputs:
+  risk:
+    description: Plan risk level (LOW, MEDIUM or HIGH)
+    value: ${{ steps.plan.outputs.risk }}
+  headline:
+    description: One-line plan impact headline
+    value: ${{ steps.plan.outputs.headline }}
+
+runs:
+  using: composite
+  steps:
+    - name: Install tofuflow
+      shell: bash
+      env:
+        VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+        case "${RUNNER_OS}" in
+          Linux)   os=linux ;;
+          macOS)   os=darwin ;;
+          Windows) os=windows ;;
+          *) echo "unsupported runner OS: ${RUNNER_OS}" >&2; exit 1 ;;
+        esac
+        case "${RUNNER_ARCH}" in
+          X64)   arch=amd64 ;;
+          ARM64) arch=arm64 ;;
+          *) echo "unsupported runner arch: ${RUNNER_ARCH}" >&2; exit 1 ;;
+        esac
+        ext=""
+        [ "${os}" = "windows" ] && ext=".exe"
+        asset="tofuflow-${os}-${arch}${ext}"
+        # Version is validated before it reaches a URL; downloads come
+        # only from this repository's GitHub releases.
+        if [ "${VERSION}" = "latest" ]; then
+          base="https://github.com/Satya-jit/tofu-flow/releases/latest/download"
+        elif printf '%s' "${VERSION}" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+          base="https://github.com/Satya-jit/tofu-flow/releases/download/${VERSION}"
+        else
+          echo "invalid version input: ${VERSION} (expected latest or vX.Y.Z)" >&2
+          exit 1
+        fi
+        mkdir -p "${RUNNER_TEMP}/tofuflow"
+        cd "${RUNNER_TEMP}/tofuflow"
+        curl -fsSL "${base}/${asset}" -o "tofuflow${ext}"
+        curl -fsSL "${base}/checksums.txt" -o checksums.txt
+        # Verify SHA-256 against the release checksums before the
+        # binary is made executable or run. Fail closed on mismatch
+        # or a missing checksum entry.
+        expected="$(awk -v a="${asset}" '$2 == a {print $1}' checksums.txt)"
+        if [ -z "${expected}" ]; then
+          echo "no checksum entry for ${asset} in release checksums.txt" >&2
+          exit 1
+        fi
+        if command -v sha256sum > /dev/null 2>&1; then
+          actual="$(sha256sum "tofuflow${ext}" | awk '{print $1}')"
+        else
+          actual="$(shasum -a 256 "tofuflow${ext}" | awk '{print $1}')"
+        fi
+        if [ "${actual}" != "${expected}" ]; then
+          echo "checksum mismatch for ${asset}: expected ${expected}, got ${actual}" >&2
+          exit 1
+        fi
+        echo "verified ${asset} sha256 ${actual}"
+        chmod +x "tofuflow${ext}"
+        echo "${RUNNER_TEMP}/tofuflow" >> "${GITHUB_PATH}"
+
+    - name: Run tofuflow plan
+      id: plan
+      shell: bash
+      env:
+        INPUT_DIR: ${{ inputs.dir }}
+        INPUT_ENV: ${{ inputs.env }}
+        INPUT_FAIL_ON: ${{ inputs.fail-on }}
+        INPUT_BIN: ${{ inputs.bin }}
+        INPUT_COMMENT: ${{ inputs.comment }}
+        GH_TOKEN: ${{ inputs.github-token }}
+      run: |
+        set +e
+        args=(plan --dir "${INPUT_DIR}")
+        [ -n "${INPUT_ENV}" ] && args+=(--env "${INPUT_ENV}")
+        [ -n "${INPUT_FAIL_ON}" ] && args+=(--fail-on "${INPUT_FAIL_ON}")
+        [ -n "${INPUT_BIN}" ] && args+=(--bin "${INPUT_BIN}")
+        tofuflow "${args[@]}"
+        code=$?
+        set -e
+
+        summary_md="${INPUT_DIR}/.tofuflow/summary.md"
+        summary_json="${INPUT_DIR}/.tofuflow/summary.json"
+
+        if [ -f "${summary_md}" ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+          cat "${summary_md}" >> "${GITHUB_STEP_SUMMARY}"
+        fi
+
+        if [ -f "${summary_json}" ]; then
+          python3 - "${summary_json}" >> "${GITHUB_OUTPUT}" <<'PY'
+        import json, sys
+        with open(sys.argv[1]) as fh:
+            summary = json.load(fh)["summary"]
+        print(f"risk={summary['risk']}")
+        print(f"headline={summary['headline']}")
+        PY
+        fi
+
+        if [ "${INPUT_COMMENT}" = "true" ] && [ -f "${summary_md}" ] \
+           && [ "${GITHUB_EVENT_NAME}" = "pull_request" ]; then
+          marker="<!-- tofuflow-plan-summary -->"
+          body_file="$(mktemp)"
+          { echo "${marker}"; cat "${summary_md}"; } > "${body_file}"
+          pr_number="$(python3 -c 'import json,os; print(json.load(open(os.environ["GITHUB_EVENT_PATH"]))["pull_request"]["number"])')"
+          existing="$(gh api "repos/${GITHUB_REPOSITORY}/issues/${pr_number}/comments" \
+            --paginate --jq ".[] | select(.body | contains(\"${marker}\")) | .id" | head -n 1)"
+          if [ -n "${existing}" ]; then
+            gh api -X PATCH "repos/${GITHUB_REPOSITORY}/issues/comments/${existing}" \
+              -F "body=@${body_file}" > /dev/null
+          else
+            gh api -X POST "repos/${GITHUB_REPOSITORY}/issues/${pr_number}/comments" \
+              -F "body=@${body_file}" > /dev/null
+          fi
+        fi
+
+        # Propagate the tofuflow exit code, including 3 (risk gate).
+        exit "${code}"

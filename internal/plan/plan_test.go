@@ -1,6 +1,10 @@
 package plan
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/Satya-jit/tofu-flow/internal/policy"
+)
 
 const sample = `{
   "format_version": "1.2",
@@ -144,4 +148,95 @@ func TestHeadlineAndAttributes(t *testing.T) {
 		t.Fatal("headline must be generated")
 	}
 	t.Log(sum.Headline)
+}
+
+func TestPolicyProtectedEscalates(t *testing.T) {
+	data := `{"resource_changes":[
+	  {"address":"google_compute_instance.web","type":"google_compute_instance",
+	   "change":{"actions":["delete"]}},
+	  {"address":"module.app.google_compute_instance.api","type":"google_compute_instance",
+	   "change":{"actions":["delete","create"]}}]}`
+	pol := policy.Policy{
+		ProtectedTypes:     []string{"google_compute_instance"},
+		ProtectedAddresses: []string{"module.app.*"},
+	}
+	sum, err := SummarizeWithPolicy([]byte(data), "dev", pol)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sum.Risk != High {
+		t.Fatalf("risk = %s, want HIGH", sum.Risk)
+	}
+	for _, ch := range sum.Changes {
+		found := false
+		for _, r := range ch.Reasons {
+			if r == "protected by policy (.tofuflow.yaml)" {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("%s missing protected reason: %v", ch.Address, ch.Reasons)
+		}
+	}
+	// Protected create/update must not escalate.
+	create := `{"resource_changes":[{"address":"google_compute_instance.new",
+	  "type":"google_compute_instance","change":{"actions":["create"]}}]}`
+	sum, _ = SummarizeWithPolicy([]byte(create), "dev", pol)
+	if sum.Risk != Low {
+		t.Fatalf("protected create risk = %s, want LOW", sum.Risk)
+	}
+}
+
+func TestPolicyProdPatternEscalates(t *testing.T) {
+	data := `{"resource_changes":[{"address":"google_compute_instance.web",
+	  "type":"google_compute_instance","change":{"actions":["delete"]}}]}`
+	pol := policy.Policy{ProdPatterns: []string{"eu-live"}}
+	sum, _ := SummarizeWithPolicy([]byte(data), "EU-Live", pol)
+	if sum.Risk != High {
+		t.Fatalf("prod pattern risk = %s, want HIGH", sum.Risk)
+	}
+	sum, _ = SummarizeWithPolicy([]byte(data), "dev", pol)
+	if sum.Risk != Medium {
+		t.Fatalf("non-matching risk = %s, want MEDIUM", sum.Risk)
+	}
+}
+
+func TestPolicyMaxDestroysViolation(t *testing.T) {
+	data := `{"resource_changes":[
+	  {"address":"null_resource.a","type":"null_resource","change":{"actions":["delete"]}},
+	  {"address":"null_resource.b","type":"null_resource","change":{"actions":["delete"]}}]}`
+	limit := 1
+	sum, err := SummarizeWithPolicy([]byte(data), "dev",
+		policy.Policy{MaxDestroys: &limit})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sum.PolicyViolations) != 1 {
+		t.Fatalf("violations = %v", sum.PolicyViolations)
+	}
+	if sum.Risk != High {
+		t.Fatalf("risk = %s, want HIGH (batch over limit)", sum.Risk)
+	}
+	// Within limit: no violation.
+	limit = 5
+	sum, _ = SummarizeWithPolicy([]byte(data), "dev",
+		policy.Policy{MaxDestroys: &limit})
+	if len(sum.PolicyViolations) != 0 || sum.Risk != Medium {
+		t.Fatalf("within limit: violations=%v risk=%s", sum.PolicyViolations, sum.Risk)
+	}
+	// Default threshold escalates risk but records no violation:
+	// violations are reserved for explicitly configured limits.
+	big := `{"resource_changes":[`
+	for i := 0; i < 6; i++ {
+		if i > 0 {
+			big += ","
+		}
+		big += `{"address":"null_resource.x` + string(rune('0'+i)) +
+			`","type":"null_resource","change":{"actions":["delete"]}}`
+	}
+	big += `]}`
+	sum, _ = Summarize([]byte(big), "dev")
+	if sum.Risk != High || len(sum.PolicyViolations) != 0 {
+		t.Fatalf("default batch: risk=%s violations=%v", sum.Risk, sum.PolicyViolations)
+	}
 }

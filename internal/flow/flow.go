@@ -322,7 +322,8 @@ func Present(out io.Writer, s plan.Summary, color bool) {
 		title   string
 		actions []string
 	}{
-		{"Destroy / replace", []string{"replace", "delete"}},
+		{"Destroy", []string{"delete"}},
+		{"Replace", []string{"replace"}},
 		{"Update in place", []string{"update"}},
 		{"Create", []string{"create"}},
 		{"Other", []string{"forget", "read"}},

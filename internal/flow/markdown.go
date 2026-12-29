@@ -47,7 +47,8 @@ func Markdown(s plan.Summary, env, bin string) string {
 		actions []string
 		open    bool
 	}{
-		{"Destroy / replace", []string{"replace", "delete"}, true},
+		{"Destroy", []string{"delete"}, true},
+		{"Replace", []string{"replace"}, true},
 		{"Update in place", []string{"update"}, false},
 		{"Create", []string{"create"}, false},
 		{"Other", []string{"forget", "read"}, false},

@@ -31,7 +31,7 @@ Plan summary
   Risk: HIGH
   create 1 · update 1 · replace 1 · delete 0 · unchanged 1
 
-Destroy / replace
+Destroy (1)
   [HIGH] google_sql_database_instance.main — replace
       settings.tier: "db-custom-2" -> "db-custom-4"
       reason: forced by attribute(s): settings.tier

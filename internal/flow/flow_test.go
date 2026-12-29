@@ -118,7 +118,7 @@ func TestPlanPresentsAndSavesSummary(t *testing.T) {
 		}
 	}
 	out := opts.Out.(*bytes.Buffer).String()
-	for _, want := range []string{"Plan summary", "Destroy / replace", "Apply with:"} {
+	for _, want := range []string{"Plan summary", "Destroy (", "Apply with:"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("output missing %q:\n%s", want, out)
 		}
@@ -277,7 +277,7 @@ func TestMarkdownRendering(t *testing.T) {
 	for _, want := range []string{
 		"## OpenTofu plan summary", "**Risk: HIGH**", "Environment: `prod`",
 		"| Create | Update | Replace | Delete | Unchanged |",
-		"### Policy violations", "<details open>", "Destroy / replace",
+		"### Policy violations", "<details open>", "Replace",
 		`"a\|b"`, "\\`c\\`", "Drift (modified outside OpenTofu/Terraform)",
 		"tofu apply .tofuflow/tfplan",
 	} {

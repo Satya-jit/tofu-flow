@@ -25,10 +25,14 @@ acknowledgement within a few days.
   dependencies, which keeps the supply-chain surface limited to the
   Go toolchain and the release pipeline.
 - **Saved plans are sensitive.** A saved plan file can contain
-  sensitive values in plain text. tofuflow writes `.tofuflow/` with
-  `0700` permissions and the plan/summary files with `0600`. Add
-  `.tofuflow/` to `.gitignore` and never commit or upload the plan
-  file. Treat it like state.
+  sensitive values in plain text. On Linux and macOS tofuflow writes
+  `.tofuflow/` with `0700` permissions and the plan/summary files
+  with `0600`, so only the owner can read them. Windows has no POSIX
+  permission bits, so there `0600` is not enforced — the saved plan
+  relies on the inherited NTFS ACLs of the project directory. Keep
+  the project directory private on Windows, the same way you would
+  protect a state file. Everywhere: add `.tofuflow/` to `.gitignore`
+  and never commit or upload the plan file. Treat it like state.
 - **Summaries mask sensitive values.** Attributes marked sensitive by
   the provider are rendered as `(sensitive)` in terminal output,
   `summary.txt`, `summary.json` and `summary.md`, including removed

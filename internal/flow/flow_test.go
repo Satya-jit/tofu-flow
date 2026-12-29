@@ -374,14 +374,19 @@ func TestSensitiveValuesMaskedInAllOutputs(t *testing.T) {
 			t.Fatalf("%s missing (sensitive) mask:\n%s", name, content)
 		}
 	}
-	// Saved plan and state dir permissions.
-	if info, err := os.Stat(filepath.Join(dir, ".tofuflow", "tfplan")); err != nil ||
-		info.Mode().Perm() != 0o600 {
-		t.Fatalf("tfplan perms = %v err=%v", info.Mode().Perm(), err)
-	}
-	if info, err := os.Stat(filepath.Join(dir, ".tofuflow")); err != nil ||
-		info.Mode().Perm() != 0o700 {
-		t.Fatalf(".tofuflow perms = %v err=%v", info.Mode().Perm(), err)
+	// Saved plan and state dir permissions. POSIX bits only: Windows
+	// does not report them through Go (a writable file reads back as
+	// 0666), so there the directory ACLs are what protect the plan —
+	// see SECURITY.md. The masking assertions above run everywhere.
+	if runtime.GOOS != "windows" {
+		if info, err := os.Stat(filepath.Join(dir, ".tofuflow", "tfplan")); err != nil ||
+			info.Mode().Perm() != 0o600 {
+			t.Fatalf("tfplan perms = %v err=%v", info.Mode().Perm(), err)
+		}
+		if info, err := os.Stat(filepath.Join(dir, ".tofuflow")); err != nil ||
+			info.Mode().Perm() != 0o700 {
+			t.Fatalf(".tofuflow perms = %v err=%v", info.Mode().Perm(), err)
+		}
 	}
 }
 

@@ -2,18 +2,38 @@ name: ci
 on:
   push:
   pull_request:
+permissions:
+  contents: read
+env:
+  # Prove each matrix leg really builds with its stated Go version;
+  # without this the go.mod toolchain directive would silently
+  # upgrade the oldest-supported leg to the latest toolchain.
+  GOTOOLCHAIN: local
 jobs:
   test:
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
+        # Oldest supported Go line (language level in go.mod) and the
+        # latest patched toolchain used for releases.
+        go: ["1.26", "1.27.5"]
+        # macOS hosted runners are capacity constrained and jobs
+        # regularly fail to be acquired at all; one macOS leg on the
+        # release toolchain is enough signal, oldest-Go coverage
+        # still runs on ubuntu and windows.
+        exclude:
+          - os: macos-latest
+            go: "1.26"
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: "1.24"
+          go-version: ${{ matrix.go }}
+          # Zero dependencies, so no go.sum; caching only warns.
+          cache: false
       - run: go vet ./...
       - run: go test ./...
       - run: go build -o tofuflow ./cmd/tofuflow

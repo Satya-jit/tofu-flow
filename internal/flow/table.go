@@ -95,11 +95,6 @@ func wrapText(s string, width int) []string {
 	return lines
 }
 
-type tableRow struct {
-	risk, action, resource, changes string // pre-coloured where needed
-	plainChanges                    []string
-}
-
 // renderTable draws one group's changes as a bordered, colour-coded table.
 func renderTable(out io.Writer, c palette, changes []plan.Change) {
 	const (

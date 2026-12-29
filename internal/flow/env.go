@@ -55,3 +55,20 @@ func inferEnv(explicit, workspace, dir string, varFiles []string) (env, source s
 	}
 	return "", ""
 }
+
+// validWorkspaceName mirrors the workspace naming rules enforced by
+// OpenTofu/Terraform, so an invalid --workspace fails immediately
+// with a clear message instead of a child-process error.
+func validWorkspaceName(name string) bool {
+	if name == "" || len(name) > 64 {
+		return false
+	}
+	for _, r := range name {
+		ok := (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') ||
+			(r >= '0' && r <= '9') || r == '-' || r == '_'
+		if !ok {
+			return false
+		}
+	}
+	return true
+}

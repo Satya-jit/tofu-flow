@@ -33,6 +33,10 @@ type Options struct {
 	// Env is the environment name for risk assessment, e.g. "prod".
 	// Empty falls back to the current workspace name.
 	Env string
+	// Workspace selects the OpenTofu/Terraform workspace for every
+	// child command via TF_WORKSPACE, without changing the
+	// workspace selected on disk. Empty uses the selected workspace.
+	Workspace string
 	// VarFiles are -var-file arguments, in order.
 	VarFiles []string
 	// Vars are -var KEY=VALUE arguments, in order.
@@ -176,6 +180,9 @@ type Result struct {
 func (o Options) command(ctx context.Context, args ...string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, o.Bin, args...)
 	cmd.Dir = o.Dir
+	if o.Workspace != "" {
+		cmd.Env = append(os.Environ(), "TF_WORKSPACE="+o.Workspace)
+	}
 	cmd.WaitDelay = 5 * time.Second
 	return cmd
 }
@@ -277,6 +284,9 @@ func (o *Options) resolveBin() error {
 // running child process.
 func Check(ctx context.Context, o Options) error {
 	o.defaults()
+	if o.Workspace != "" && !validWorkspaceName(o.Workspace) {
+		return fmt.Errorf("invalid workspace name %q: use letters, digits, - and _", o.Workspace)
+	}
 	if err := o.resolveBin(); err != nil {
 		return err
 	}
@@ -412,6 +422,9 @@ func (o Options) loadPolicy() (policy.Policy, error) {
 // way.
 func Plan(ctx context.Context, o Options) (Result, error) {
 	o.defaults()
+	if o.Workspace != "" && !validWorkspaceName(o.Workspace) {
+		return Result{}, fmt.Errorf("invalid workspace name %q: use letters, digits, - and _", o.Workspace)
+	}
 	if err := o.resolveBin(); err != nil {
 		return Result{}, err
 	}

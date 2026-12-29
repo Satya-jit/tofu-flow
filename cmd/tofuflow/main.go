@@ -39,6 +39,8 @@ Flags:
   --dir DIR           working directory (default .)
   --bin NAME          tofu or terraform binary (default: auto-detect,
                       tofu preferred, terraform fallback)
+  --workspace NAME    workspace to plan in, e.g. prod (default: selected
+                      workspace; does not change the selection on disk)
   --env NAME          environment name, e.g. prod (default: inferred from
                       workspace, var-file name or directory name)
   --var-file FILE     variable file, repeatable
@@ -143,6 +145,8 @@ func parseArgs(args []string) (string, flow.Options, error) {
 			opts.Bin, err = next()
 		case "--env":
 			opts.Env, err = next()
+		case "--workspace":
+			opts.Workspace, err = next()
 		case "--var-file":
 			var v string
 			if v, err = next(); err == nil {

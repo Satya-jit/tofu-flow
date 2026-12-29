@@ -113,6 +113,28 @@ table, changes grouped by action in collapsible sections with
 attribute tables, drift and policy violations. Paste it into a PR,
 or let the GitHub Action post it (below).
 
+## Workspaces
+
+Workspace users run tofuflow exactly as they run OpenTofu/Terraform.
+Select the workspace once, then plan:
+
+```sh
+tofu workspace select prod
+tofuflow plan
+```
+
+Or select it for a single run without changing the selection on disk:
+
+```sh
+tofuflow plan --workspace prod
+```
+
+`--workspace` sets `TF_WORKSPACE` for every child command, so fmt,
+init, validate and plan all run in that workspace. The workspace
+name also becomes the environment for risk assessment, so a delete
+in the `prod` workspace is HIGH without any `--env` flag. In CI,
+`TF_WORKSPACE=prod tofuflow plan` works the same way.
+
 ## Risk gate
 
 ```sh

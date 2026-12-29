@@ -306,14 +306,17 @@ func (o Options) workspace() string {
 }
 
 // Present renders the structured plan summary: headline, risk, then
-// changes grouped by action with attribute-level detail.
+// changes grouped by action as colour-coded tables with attribute detail.
 func Present(out io.Writer, s plan.Summary, color bool) {
 	c := palette{color}
 	fmt.Fprintf(out, "\n%s\n  %s\n", c.bold("Plan summary"), s.Headline)
 	fmt.Fprintf(out, "  Risk: %s\n", c.risk(s.Risk))
-	fmt.Fprintf(out, "  create %d · update %d · replace %d · delete %d · unchanged %d\n",
-		s.Counts["create"], s.Counts["update"], s.Counts["replace"],
-		s.Counts["delete"], s.Unchanged)
+	fmt.Fprintf(out, "  %s create %d   %s update %d   %s replace %d   %s delete %d   %s unchanged %d\n",
+		c.green("+"), s.Counts["create"],
+		c.yellow("~"), s.Counts["update"],
+		c.red("-")+"/"+c.green("+"), s.Counts["replace"],
+		c.red("-"), s.Counts["delete"],
+		c.dim("="), s.Unchanged)
 
 	groups := []struct {
 		title   string
@@ -336,16 +339,8 @@ func Present(out io.Writer, s plan.Summary, color bool) {
 		if len(changes) == 0 {
 			continue
 		}
-		fmt.Fprintf(out, "\n%s\n", c.bold(g.title))
-		for _, ch := range changes {
-			fmt.Fprintf(out, "  [%s] %s — %s\n", c.risk(ch.Risk), ch.Address, ch.Action)
-			for _, attr := range ch.Attributes {
-				fmt.Fprintf(out, "      %s: %s -> %s\n", attr.Path, attr.Before, attr.After)
-			}
-			for _, r := range ch.Reasons {
-				fmt.Fprintf(out, "      %s %s\n", c.dim("reason:"), r)
-			}
-		}
+		fmt.Fprintf(out, "\n%s (%d)\n", c.bold(g.title), len(changes))
+		renderTable(out, c, changes)
 	}
 
 	if len(s.PolicyViolations) > 0 {
@@ -356,16 +351,13 @@ func Present(out io.Writer, s plan.Summary, color bool) {
 	}
 
 	if len(s.Drift) > 0 {
-		fmt.Fprintf(out, "\n%s\n", c.bold("Drift (modified outside OpenTofu/Terraform)"))
-		for _, ch := range s.Drift {
-			fmt.Fprintf(out, "  %s\n", ch.Address)
-			for _, attr := range ch.Attributes {
-				fmt.Fprintf(out, "      %s: %s -> %s\n", attr.Path, attr.Before, attr.After)
-			}
-		}
+		fmt.Fprintf(out, "\n%s (%d)\n", c.bold("Drift (modified outside OpenTofu/Terraform)"), len(s.Drift))
+		renderTable(out, c, s.Drift)
 	}
 }
 
+// loadPolicy reads the policy file: an explicit --policy path must
+// exist; the default <dir>/.tofuflow.yaml is loaded when present.
 func (o Options) loadPolicy() (policy.Policy, error) {
 	if o.PolicyPath != "" {
 		pol, found, err := policy.LoadFile(o.PolicyPath)
@@ -373,7 +365,7 @@ func (o Options) loadPolicy() (policy.Policy, error) {
 			return policy.Policy{}, err
 		}
 		if !found {
-			return policy.Policy{}, fmt.Errorf("policy file %s not found", o.PolicyPath)
+			return policy.Policy{}, fmt.Errorf("policy file not found: %s", o.PolicyPath)
 		}
 		return pol, nil
 	}

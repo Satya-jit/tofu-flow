@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"strings"
 	"syscall"
 
@@ -17,12 +18,30 @@ import (
 	"github.com/Satya-jit/tofu-flow/internal/plan"
 )
 
+// version is injected at release build time via
+// -ldflags "-X main.version=vX.Y.Z" (see Makefile dist target).
+// go install builds fall back to the module version recorded by
+// the Go toolchain; local builds report "dev".
+var version = "dev"
+
+func versionString() string {
+	if version != "dev" {
+		return version
+	}
+	if info, ok := debug.ReadBuildInfo(); ok &&
+		info.Main.Version != "" && info.Main.Version != "(devel)" {
+		return info.Main.Version
+	}
+	return version
+}
+
 const usage = `tofuflow — OpenTofu and Terraform plan workflow with structured impact summary
 
 Usage:
   tofuflow plan   [flags] [-- extra plan args]   fmt + init + validate + saved plan + summary
   tofuflow check  [flags]                        fmt + init + validate only
   tofuflow        [flags]                        same as plan
+  tofuflow version                               print version and exit
 
 Works with OpenTofu and Terraform in one tool: when --bin is not
 set, tofu is auto-detected first, then terraform.
@@ -78,6 +97,9 @@ func run(args []string) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	switch cmd {
+	case "version":
+		fmt.Printf("tofuflow %s\n", versionString())
+		return 0
 	case "help":
 		fmt.Print(usage)
 		return 0
@@ -101,6 +123,14 @@ func run(args []string) int {
 }
 
 func parseArgs(args []string) (string, flow.Options, error) {
+	if len(args) > 0 {
+		switch args[0] {
+		case "-version", "--version":
+			return "version", flow.Options{}, nil
+		case "-h", "--help":
+			return "help", flow.Options{}, nil
+		}
+	}
 	cmd := "plan"
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
 		cmd = args[0]
@@ -108,6 +138,8 @@ func parseArgs(args []string) (string, flow.Options, error) {
 	}
 	switch cmd {
 	case "plan", "check":
+	case "version", "-version", "--version":
+		return "version", flow.Options{}, nil
 	case "help", "-h", "--help":
 		return "help", flow.Options{}, nil
 	default:

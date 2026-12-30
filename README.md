@@ -255,6 +255,26 @@ the widest build compatibility — while the `toolchain` directive and
 release pipeline build with the latest patched toolchain (go1.27.5)
 so shipped binaries always carry current security fixes.
 
+## Updating
+
+Check the installed version with `tofuflow version`. To update:
+
+- **Go install:** re-run `go install github.com/Satya-jit/tofu-flow/cmd/tofuflow@latest`
+  (or pin a release: `@v0.3.0`).
+- **Prebuilt binary:** download the new binary from the
+  [latest release](https://github.com/Satya-jit/tofu-flow/releases/latest),
+  verify it against `checksums.txt`, and replace the old file. The
+  `releases/latest/download/...` URLs in the install examples always
+  serve the newest release.
+- **GitHub Action:** bump the version in your workflow
+  (`uses: Satya-jit/tofu-flow@v0.3.0`), or let Dependabot open the
+  pull request for you. Pinning a version is deliberate: CI should
+  never change tools silently.
+
+There is no background auto-update and no update check in the
+binary: tofuflow makes no network calls, so it cannot phone home
+to ask whether a newer release exists.
+
 ## Security
 
 - **No telemetry, no network calls** in the binary; zero third-party

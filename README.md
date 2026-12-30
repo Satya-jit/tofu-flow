@@ -50,7 +50,7 @@ Saved plan: .tofuflow/tfplan
 Apply with: tofu apply .tofuflow/tfplan
 ```
 
-![tofuflow demo](docs/image.gif)
+![tofuflow demo](docs/image.gif?v=2)
 
 ## Summary contents
 

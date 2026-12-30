@@ -4,17 +4,21 @@ on:
     tags: ["v*"]
 permissions:
   contents: write
+env:
+  # Release binaries are built with exactly the pinned, latest
+  # patched toolchain; never a silent toolchain switch.
+  GOTOOLCHAIN: local
 jobs:
   release:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: "1.24"
+          go-version: "1.27.5"
       - run: go test ./...
-      - run: make dist
-      - uses: softprops/action-gh-release@v2
+      - run: make dist VERSION=${{ github.ref_name }}
+      - uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
         with:
           files: |
             dist/tofuflow-*
